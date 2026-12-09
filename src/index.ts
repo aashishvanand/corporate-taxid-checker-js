@@ -266,13 +266,14 @@ async function validateTaxIds(
 ): Promise<BulkValidationResult[]> {
     const opts = resolveOptions(options, debug);
     if (!Array.isArray(items)) return [];
-    // A fixed snapshot: a custom fetch that appends to the caller's array during a
-    // lookup cannot add work past the maxItems check.
-    items = items.slice();
+    // Reject an oversized batch from its length alone, before copying it.
     const maxItems = opts.maxItems;
     if (typeof maxItems === 'number' && Number.isFinite(maxItems) && maxItems >= 0 && items.length > maxItems) {
         throw new RangeError(`validateTaxIds: ${items.length} items exceeds maxItems (${maxItems})`);
     }
+    // A fixed snapshot: a custom fetch that appends to the caller's array during a
+    // lookup cannot add work past the maxItems check.
+    items = items.slice();
     const run = async (item: BulkValidationItem): Promise<BulkValidationResult> => {
         // A malformed item must not reject the whole batch.
         let countryCode = '';
