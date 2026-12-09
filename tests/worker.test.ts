@@ -46,7 +46,7 @@ describe('online-check worker', () => {
 
     test('requires the configured API token', async () => {
         const guarded = { ...env, API_TOKEN: 'secret-token' };
-        for (const headers of [{}, { 'X-API-Token': 'wrong' }, { Authorization: 'Bearer wrong' }]) {
+        for (const headers of [{}, { 'X-API-Token': 'wrong' }, { Authorization: 'Bearer wrong' }] as Record<string, string>[]) {
             const res = await handle(post({ countryCode: 'BE', taxId: 'BE0417497106' }, headers), guarded);
             expect(res.status).toBe(401);
             expect(await res.json()).toMatchObject({ reason: 'UNAUTHORIZED' });
@@ -56,7 +56,7 @@ describe('online-check worker', () => {
         for (const headers of [
             { 'X-API-Token': 'secret-token' },
             { Authorization: 'Bearer secret-token' },
-        ]) {
+        ] as Record<string, string>[]) {
             const res = await handle(post({ countryCode: 'BE', taxId: 'BE0417497106' }, headers), guarded);
             expect(res.status).toBe(200);
         }
@@ -92,13 +92,29 @@ describe('online-check worker', () => {
         expect(upstream).not.toHaveBeenCalled();
     });
 
-    test('uses forwarded headers for the rate-limit key when CF-Connecting-IP is absent', async () => {
+    test('ignores spoofable forwarded headers for the rate-limit key by default', async () => {
         const keys: string[] = [];
         await handle(post({ countryCode: 'BE', taxId: 'BE0417497106' }, { 'X-Forwarded-For': '203.0.113.7, 10.0.0.1' }), {
             ...env,
             RATE_LIMITER: { limit: async ({ key }: { key: string }) => { keys.push(key); return { success: true }; } },
         });
-        expect(keys).toEqual(['203.0.113.7']);
+        expect(keys).toEqual(['unknown']);
+    });
+
+    test('uses the configured trusted IP header when CF-Connecting-IP is absent', async () => {
+        const keys: string[] = [];
+        const limiter = { limit: async ({ key }: { key: string }) => { keys.push(key); return { success: true }; } };
+        await handle(post({ countryCode: 'BE', taxId: 'BE0417497106' }, { 'X-Forwarded-For': '203.0.113.7, 10.0.0.1' }), {
+            ...env, TRUSTED_IP_HEADER: 'X-Forwarded-For', RATE_LIMITER: limiter,
+        });
+        // The modes are exclusive: with a trusted header set, CF-Connecting-IP is ignored.
+        await handle(post({ countryCode: 'BE', taxId: 'BE0417497106' }, { 'X-Forwarded-For': '203.0.113.7', 'CF-Connecting-IP': '198.51.100.9' }), {
+            ...env, TRUSTED_IP_HEADER: 'X-Forwarded-For', RATE_LIMITER: limiter,
+        });
+        await handle(post({ countryCode: 'BE', taxId: 'BE0417497106' }, { 'CF-Connecting-IP': '198.51.100.9' }), {
+            ...env, TRUSTED_IP_HEADER: 'X-Forwarded-For', RATE_LIMITER: limiter,
+        });
+        expect(keys).toEqual(['203.0.113.7', '203.0.113.7', 'unknown']);
     });
 
     test('rejects a locally impossible format before calling the registry', async () => {
@@ -151,7 +167,7 @@ describe('online-check worker', () => {
         });
         const req = new Request('https://w.test/check', {
             method: 'POST',
-            headers: { Origin: 'https://demo.test' },
+            headers: { Origin: 'https://demo.test', 'Content-Type': 'application/json' },
             body: stream,
             duplex: 'half',
         } as RequestInit);

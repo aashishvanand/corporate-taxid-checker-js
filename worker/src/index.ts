@@ -13,20 +13,27 @@
  */
 import { checkOnline, getOnlineProvider, normalizeForVies } from '../../src/online';
 import type { OnlineCheckResult } from '../../src/online';
-import { validateTaxId } from '../../src/index';
+import { matchTaxId, countryHasOnlineEntry } from '../../src/match';
+
+type LocalDecision =
+    | { ok: true; onlineCountry: string }
+    | { ok: false; result: OnlineCheckResult };
 
 /**
- * Full offline validation (regex + check digit) before spending VIES / ABN quota.
- * The static validator registry in `src/validators/index.ts` lets Workers bundle the
- * same code path as Node and browsers, so a corrupted check digit never reaches the
- * registry.
+ * Full offline validation (regex + check digit) before spending VIES / ABN quota, and the
+ * privacy gate: only a value whose *matched entry* is online-capable may reach a registry.
+ * A valid IT Codice Fiscale or AU TFN passes regex + checksum, but it is personal data and
+ * not a VAT number / ABN, so it gets `not_supported` and is never sent upstream.
  */
-async function localValidationFailure(countryCode: string, taxId: string): Promise<string | null> {
-    // VIES uses `EL` for Greece; the country data uses `GR`.
-    const local = await validateTaxId(countryCode === 'EL' ? 'GR' : countryCode, taxId);
-    if (typeof local === 'string' || !local.regexValid) return 'LOCAL_FORMAT_MISMATCH';
-    if (local.checkSumCheckPresent && !local.checkSum) return 'LOCAL_CHECKSUM_MISMATCH';
-    return null;
+function localDecision(countryCode: string, taxId: string): LocalDecision {
+    // Territory aliases cover the VIES prefixes (EL → GR, XI → GB).
+    const local = matchTaxId(countryCode, taxId.toUpperCase());
+    if (!local || !local.regexValid) return { ok: false, result: { status: 'invalid', reason: 'LOCAL_FORMAT_MISMATCH' } };
+    if (local.checkSumCheckPresent && !local.checkSum) {
+        return { ok: false, result: { status: 'invalid', reason: 'LOCAL_CHECKSUM_MISMATCH' } };
+    }
+    if (!local.onlineCheckPresent || !local.onlineCountry) return { ok: false, result: { status: 'not_supported' } };
+    return { ok: true, onlineCountry: local.onlineCountry };
 }
 
 export interface Env {
@@ -40,6 +47,13 @@ export interface Env {
      * `wrangler secret put API_TOKEN`
      */
     API_TOKEN?: string;
+    /**
+     * Only for deployments behind another proxy (not Cloudflare): the header that proxy sets
+     * to the client IP, e.g. "X-Forwarded-For". Leave unset on Cloudflare, where only
+     * CF-Connecting-IP is trusted: anyone can send X-Forwarded-For and pick their own
+     * rate-limit bucket.
+     */
+    TRUSTED_IP_HEADER?: string;
     /** Workers Rate Limiting binding (see wrangler.jsonc). Optional. */
     RATE_LIMITER?: { limit(opts: { key: string }): Promise<{ success: boolean }> };
 }
@@ -95,7 +109,7 @@ async function readBodyWithLimit(req: Request, limit: number): Promise<string | 
             if (done) break;
             total += value.byteLength;
             if (total > limit) {
-                await reader.cancel();
+                reader.cancel().catch(() => undefined); // not awaited: it may never settle
                 return null;
             }
             text += decoder.decode(value, { stream: true });
@@ -107,20 +121,30 @@ async function readBodyWithLimit(req: Request, limit: number): Promise<string | 
     }
 }
 
-function cacheKey(countryCode: string, taxId: string): Request {
-    // VIES accepts both GR and EL for Greece; they must share one cache entry.
-    const canonical = countryCode === 'EL' ? 'GR' : countryCode;
-    const id = getOnlineProvider(countryCode) === 'abr' ? taxId.replace(/\D/g, '') : normalizeForVies(countryCode, taxId);
-    return new Request(`https://online-check.cache/${canonical}/${encodeURIComponent(id)}`);
+/**
+ * Cache key per registry lookup. `onlineCountry` is the registry country (GR for Greece
+ * whether the caller sent GR or EL, XI for Northern Ireland whether it sent XI or GB).
+ */
+export function cacheKey(onlineCountry: string, taxId: string): Request {
+    const id = getOnlineProvider(onlineCountry) === 'abr' ? taxId.replace(/\D/g, '') : normalizeForVies(onlineCountry, taxId);
+    return new Request(`https://online-check.cache/${onlineCountry}/${encodeURIComponent(id)}`);
 }
 
-/** Rate-limit key: Cloudflare always sets CF-Connecting-IP; fall back for other deployments. */
-function clientKey(req: Request): string {
-    const cf = req.headers.get('CF-Connecting-IP');
-    if (cf) return cf;
-    const forwarded = req.headers.get('X-Forwarded-For')?.split(',')[0]?.trim();
-    if (forwarded) return forwarded;
-    return req.headers.get('X-Real-IP')?.trim() || 'unknown';
+/**
+ * Rate-limit key. The two ingress modes are exclusive: with TRUSTED_IP_HEADER set, only
+ * that header (which the deployment's own proxy must overwrite, and which must be the
+ * Worker's only ingress) is read; otherwise only CF-Connecting-IP, which Cloudflare sets.
+ */
+function clientKey(req: Request, env: Env): string {
+    const header = env.TRUSTED_IP_HEADER || 'CF-Connecting-IP';
+    const value = req.headers.get(header)?.split(',')[0]?.trim();
+    return value || 'unknown';
+}
+
+/** Only JSON bodies: a CORS-simple text/plain POST from any site must not trigger lookups. */
+function isJsonRequest(req: Request): boolean {
+    const type = (req.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+    return type === 'application/json';
 }
 
 function requestToken(req: Request): string {
@@ -150,13 +174,15 @@ export async function handle(req: Request, env: Env, ctx?: { waitUntil(p: Promis
     if (!env.RATE_LIMITER) {
         return json({ status: 'unavailable', reason: 'RATE_LIMITER_NOT_CONFIGURED' }, 503, cors);
     }
-    const { success } = await env.RATE_LIMITER.limit({ key: clientKey(req) });
+    const { success } = await env.RATE_LIMITER.limit({ key: clientKey(req, env) });
     if (!success) return json({ status: 'unavailable', reason: 'RATE_LIMITED' }, 429, cors, { 'Retry-After': '60' });
 
     // Optional shared secret, for when CORS is not enough (non-browser clients).
     if (env.API_TOKEN && !tokensEqual(requestToken(req), env.API_TOKEN)) {
         return json({ status: 'unavailable', reason: 'UNAUTHORIZED' } satisfies OnlineCheckResult, 401, cors);
     }
+
+    if (!isJsonRequest(req)) return json({ error: 'unsupported_media_type' }, 415, cors);
 
     const raw = await readBodyWithLimit(req, MAX_BODY);
     if (raw === null) return json({ error: 'payload_too_large' }, 413, cors);
@@ -172,24 +198,25 @@ export async function handle(req: Request, env: Env, ctx?: { waitUntil(p: Promis
     if (!/^[A-Z]{2}$/.test(countryCode) || !/^[A-Za-z0-9 . /-]{2,24}$/.test(taxId)) {
         return json({ error: 'invalid_input' }, 400, cors);
     }
-    if (!getOnlineProvider(countryCode)) {
+    if (!countryHasOnlineEntry(countryCode)) {
         return json({ status: 'not_supported' } satisfies OnlineCheckResult, 200, cors);
     }
-    const failure = await localValidationFailure(countryCode, taxId);
-    if (failure) {
-        // Do not spend registry quota (or send an empty ABN) on a value that cannot be
-        // that country's ID.
-        return json({ status: 'invalid', reason: failure } satisfies OnlineCheckResult, 200, cors);
+    const decision = localDecision(countryCode, taxId);
+    if (!decision.ok) {
+        // Do not spend registry quota (or send an empty ABN, or a personal ID) on a value
+        // that is not that registry's ID.
+        return json(decision.result, 200, cors);
     }
+    const { onlineCountry } = decision;
 
     const cache = typeof caches !== 'undefined' ? (caches as any).default as Cache : undefined;
-    const key = cacheKey(countryCode, taxId);
+    const key = cacheKey(onlineCountry, taxId);
     if (cache) {
         const hit = await cache.match(key);
         if (hit) return json(await hit.json(), 200, cors, { 'X-Cache': 'HIT' });
     }
 
-    const result = await checkOnline(countryCode, taxId, { abrGuid: env.ABR_GUID, timeoutMs: 8000, retries: 1 });
+    const result = await checkOnline(onlineCountry, taxId, { abrGuid: env.ABR_GUID, timeoutMs: 8000, retries: 1 });
 
     // Never cache "unavailable": the next request should try the registry again
     const ttl = result.status === 'valid' ? VALID_TTL : result.status === 'invalid' ? INVALID_TTL : 0;

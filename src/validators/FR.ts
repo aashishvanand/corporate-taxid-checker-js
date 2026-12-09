@@ -21,6 +21,8 @@ function validate_fr_nif(nif: string, debug: boolean = false): boolean {
     return true;
 }
 
+const FR_KEY_ALPHABET = '0123456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
 function validate_fr_vat(vat: string, debug: boolean = false): boolean {
     // French VAT: FR + 2 check digits (digits or letters) + 9-digit SIREN
     const value = vat.replace(/\s/g, '').toUpperCase();
@@ -54,9 +56,22 @@ function validate_fr_vat(vat: string, debug: boolean = false): boolean {
             if (debug) { console.log("Invalid checksum"); }
             return false;
         }
+        return true;
     }
-    // If check digits contain letters (old format), we can't easily verify — accept regex match
 
+    // Alphanumeric ("new style") key, as implemented by python-stdnum (stdnum.fr.tva).
+    // The alphabet omits I and O; a key using them cannot be valid.
+    const i0 = FR_KEY_ALPHABET.indexOf(checkStr[0]);
+    const i1 = FR_KEY_ALPHABET.indexOf(checkStr[1]);
+    if (i0 < 0 || i1 < 0) {
+        if (debug) { console.log("Invalid check characters"); }
+        return false;
+    }
+    const check = /\d/.test(checkStr[0]) ? i0 * 24 + i1 - 10 : i0 * 34 + i1 - 100;
+    if ((parseInt(siren, 10) + 1 + Math.floor(check / 11)) % 11 !== check % 11) {
+        if (debug) { console.log("Invalid checksum"); }
+        return false;
+    }
     return true;
 }
 

@@ -11,11 +11,13 @@ browser ──POST /check {countryCode, taxId}──▶ Worker ──▶ VIES / 
 
 What keeps it safe and cheap:
 
-- **Not an open proxy:** it accepts only `{ countryCode, taxId }` with a strict character set, only for countries that have a registry, runs the full local validation (regex **and** check digit) first, and only calls the fixed registry URLs.
+- **Not an open proxy:** it accepts only `{ countryCode, taxId }` with a strict character set, runs the full local validation (regex **and** check digit) first, and only calls the fixed registry URLs.
+- **Only registry IDs leave the Worker:** the *matched* ID type must have a registry. A valid personal ID (IT Codice Fiscale, SE personnummer, AU TFN, …) gets `not_supported` and is never sent to VIES or ABN Lookup. Northern Ireland VAT numbers (`XI…`, sent as `XI` or `GB`) go to VIES as `XI`.
+- **JSON only:** requests must have `Content-Type: application/json` (415 otherwise), so a third-party page can't trigger lookups with a CORS-simple `text/plain` form POST.
 - **CORS allowlist:** only origins in `ALLOWED_ORIGINS` can read responses from a browser.
-- **Optional shared secret:** set `API_TOKEN` and every request must send `Authorization: Bearer <token>` or `X-API-Token: <token>`. This stops non-browser clients that ignore CORS. The comparison is constant-time.
-- **Per-IP rate limit:** 20 requests a minute through the Workers Rate Limiting binding, which also stops the Worker's egress IPs from being throttled by VIES. The Worker fails closed (503) if the binding is missing.
-- **Edge cache:** `valid` results are cached for 24 h and `invalid` for 1 h. `unavailable` is never cached, so a registry outage clears up on its own. GR and EL share one cache entry.
+- **Optional shared secret:** set `API_TOKEN` and every request must send `Authorization: Bearer <token>` or `X-API-Token: <token>`. This stops non-browser clients that ignore CORS. The comparison is constant-time. A token shipped to browsers is visible to anyone who opens the page, so it is not real authorization there: for a public browser demo rely on the rate limit, or put Turnstile or a server-side session in front of the Worker.
+- **Per-IP rate limit:** 20 requests a minute through the Workers Rate Limiting binding, which also stops the Worker's egress IPs from being throttled by VIES. The Worker fails closed (503) if the binding is missing. The key is `CF-Connecting-IP`; `X-Forwarded-For` is ignored because any client can set it. Only when deploying behind a different proxy, set `TRUSTED_IP_HEADER` to the header that proxy sets: then only that header is read (`CF-Connecting-IP` is ignored), so the proxy must overwrite it on every request and be the Worker's only ingress.
+- **Edge cache:** `valid` results are cached for 24 h and `invalid` for 1 h. `unavailable` is never cached, so a registry outage clears up on its own. GR and EL share one cache entry, and so do XI and GB for Northern Ireland numbers.
 
 ## Deploy
 
