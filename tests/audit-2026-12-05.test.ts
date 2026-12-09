@@ -85,9 +85,11 @@ describe('worker privacy gate', () => {
         'refuses Content-Type %s with 415 before any lookup', async (type) => {
             const headers: Record<string, string> = { Origin: 'https://demo.test' };
             if (type) headers['Content-Type'] = type;
-            const res = await handle(new Request('https://w.test/check', {
-                method: 'POST', headers, body: JSON.stringify({ countryCode: 'BE', taxId: 'BE0417497106' }),
-            }), env);
+            // Bytes, not a string: a string body makes Request add text/plain itself.
+            const body = new TextEncoder().encode(JSON.stringify({ countryCode: 'BE', taxId: 'BE0417497106' }));
+            const req = new Request('https://w.test/check', { method: 'POST', headers, body });
+            expect(req.headers.get('Content-Type')).toBe(type ?? null);
+            const res = await handle(req, env);
             expect(res.status).toBe(415);
             expect(upstream).not.toHaveBeenCalled();
         });
@@ -242,6 +244,23 @@ describe('response size cap', () => {
             .resolves.toMatchObject({ status: 'unavailable', reason: 'RESPONSE_TOO_LARGE' });
     });
 
+    test('a declared oversized body is cancelled without waiting for the cancel', async () => {
+        let cancelled = false;
+        const body = new ReadableStream({ cancel() { cancelled = true; return new Promise(() => undefined); } });
+        const f = recordingFetch(() => new Response(body, { headers: { 'Content-Length': String(MAX_RESPONSE_BYTES + 1) } }));
+        await expect(checkOnline('BE', 'BE0417497106', { endpoint: 'https://proxy.test/check', fetch: f.fetch, retries: 0 }))
+            .resolves.toMatchObject({ reason: 'RESPONSE_TOO_LARGE' });
+        expect(cancelled).toBe(true);
+    });
+
+    test('a body without a stream is measured in UTF-8 bytes', async () => {
+        const text = JSON.stringify({ valid: true, name: 'é'.repeat(MAX_RESPONSE_BYTES / 2) }); // < limit in UTF-16 units
+        expect(text.length).toBeLessThan(MAX_RESPONSE_BYTES + 40);
+        const f = recordingFetch(() => ({ ok: true, status: 200, headers: new Headers(), body: null, text: async () => text }) as unknown as Response);
+        await expect(checkOnline('BE', 'BE0417497106', { endpoint: 'https://proxy.test/check', fetch: f.fetch, retries: 0 }))
+            .resolves.toMatchObject({ reason: 'RESPONSE_TOO_LARGE' });
+    });
+
     test('an oversized ABR JSONP body is refused', async () => {
         const f = recordingFetch(() => new Response(`c(${JSON.stringify({ Abn: '1', EntityName: 'x'.repeat(MAX_RESPONSE_BYTES) })})`));
         await expect(checkOnline('AU', '33102417032', { fetch: f.fetch, abrGuid: 'g', retries: 0 }))
@@ -358,6 +377,14 @@ describe('bulk hardening', () => {
         await expect(validateTaxIds(items, { online: true, fetch: f.fetch, maxItems: 2 })).rejects.toThrow(RangeError);
         expect(f.calls).toHaveLength(0);
         await expect(validateTaxIds(items, { maxItems: 3 })).resolves.toHaveLength(3);
+    });
+
+    test('items appended during a lookup are not processed past maxItems', async () => {
+        const items = [{ countryCode: 'BE', taxId: 'BE0417497106' }];
+        const f = recordingFetch(() => { items.push({ countryCode: 'BE', taxId: 'BE0417497106' }); return jsonReply(VIES_VALID); });
+        const results = await validateTaxIds(items, { online: true, fetch: f.fetch, maxItems: 1 });
+        expect(results).toHaveLength(1);
+        expect(f.calls).toHaveLength(1);
     });
 
     test('concurrency is capped at 50', async () => {

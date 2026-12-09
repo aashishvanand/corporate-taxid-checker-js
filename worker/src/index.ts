@@ -109,7 +109,7 @@ async function readBodyWithLimit(req: Request, limit: number): Promise<string | 
             if (done) break;
             total += value.byteLength;
             if (total > limit) {
-                await reader.cancel();
+                reader.cancel().catch(() => undefined); // not awaited: it may never settle
                 return null;
             }
             text += decoder.decode(value, { stream: true });
@@ -131,17 +131,14 @@ export function cacheKey(onlineCountry: string, taxId: string): Request {
 }
 
 /**
- * Rate-limit key. On Cloudflare only CF-Connecting-IP is trustworthy; a forwarded header
- * is read only when the deployment names the one its own proxy sets.
+ * Rate-limit key. The two ingress modes are exclusive: with TRUSTED_IP_HEADER set, only
+ * that header (which the deployment's own proxy must overwrite, and which must be the
+ * Worker's only ingress) is read; otherwise only CF-Connecting-IP, which Cloudflare sets.
  */
 function clientKey(req: Request, env: Env): string {
-    const cf = req.headers.get('CF-Connecting-IP');
-    if (cf) return cf;
-    if (env.TRUSTED_IP_HEADER) {
-        const value = req.headers.get(env.TRUSTED_IP_HEADER)?.split(',')[0]?.trim();
-        if (value) return value;
-    }
-    return 'unknown';
+    const header = env.TRUSTED_IP_HEADER || 'CF-Connecting-IP';
+    const value = req.headers.get(header)?.split(',')[0]?.trim();
+    return value || 'unknown';
 }
 
 /** Only JSON bodies: a CORS-simple text/plain POST from any site must not trigger lookups. */

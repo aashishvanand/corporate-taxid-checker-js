@@ -107,11 +107,14 @@ describe('online-check worker', () => {
         await handle(post({ countryCode: 'BE', taxId: 'BE0417497106' }, { 'X-Forwarded-For': '203.0.113.7, 10.0.0.1' }), {
             ...env, TRUSTED_IP_HEADER: 'X-Forwarded-For', RATE_LIMITER: limiter,
         });
-        // CF-Connecting-IP still wins when present
+        // The modes are exclusive: with a trusted header set, CF-Connecting-IP is ignored.
         await handle(post({ countryCode: 'BE', taxId: 'BE0417497106' }, { 'X-Forwarded-For': '203.0.113.7', 'CF-Connecting-IP': '198.51.100.9' }), {
             ...env, TRUSTED_IP_HEADER: 'X-Forwarded-For', RATE_LIMITER: limiter,
         });
-        expect(keys).toEqual(['203.0.113.7', '198.51.100.9']);
+        await handle(post({ countryCode: 'BE', taxId: 'BE0417497106' }, { 'CF-Connecting-IP': '198.51.100.9' }), {
+            ...env, TRUSTED_IP_HEADER: 'X-Forwarded-For', RATE_LIMITER: limiter,
+        });
+        expect(keys).toEqual(['203.0.113.7', '203.0.113.7', 'unknown']);
     });
 
     test('rejects a locally impossible format before calling the registry', async () => {

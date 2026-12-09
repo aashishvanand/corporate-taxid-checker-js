@@ -107,4 +107,15 @@ describe('DE Steuernummer check digit (ELSTER spec)', () => {
         const wrong = await validateTaxId('DE', '99999999998');
         expect(wrong).toMatchObject({ isValid: false });
     });
+
+    test('slashes only in the published group layouts (2/3/5, 3/3/5, NRW 3/4/4)', async () => {
+        expect(await validateTaxId('DE', '19/8815/08152')).toMatchObject({ isValid: false, regexValid: false });
+        expect(await validateTaxId('DE', '1988/15/08152')).toMatchObject({ isValid: false, regexValid: false });
+        expect(await validateTaxId('DE', '99/815/08152')).toMatchObject({ regexValid: true });
+    });
+
+    test('Rheinland-Pfalz: a sum ending in 0 has no issuable check digit (ELSTER 6.1, 6.4)', () => {
+        expect(validate_de_stnr('2799081508152')).toBe(true);   // sum 48 -> 2
+        for (let p = 0; p <= 9; p++) expect(validate_de_stnr(`279908150817${p}`)).toBe(false); // sum 50
+    });
 });

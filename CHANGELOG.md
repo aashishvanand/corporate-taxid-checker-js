@@ -4,12 +4,12 @@
 
 ### Security and privacy
 
-- **Personal IDs are never sent to a registry.** The online decision is made per *matched entry*, in the library and the Worker alike (shared in `src/match.ts`). A valid IT Codice Fiscale, SE personnummer, DE Steuernummer, AU TFN and similar get `not_supported` from the Worker instead of reaching VIES/ABR.
+- **Personal IDs are never sent to a registry by `validateTaxId`, `validateTaxIds` or the Worker.** The online decision is made per *matched entry* in those entry points (shared in `src/match.ts`). A direct `checkOnline` call skips that check: pass it only IDs of a registry type. A valid IT Codice Fiscale, SE personnummer, DE Steuernummer, AU TFN and similar get `not_supported` from the Worker instead of reaching VIES/ABR.
 - **Proxy redirects are refused** (`redirect: 'error'`, reason `PROXY_REDIRECT`), so a 307 can no longer re-send the tax ID and `endpointHeaders` to another origin.
 - **Registry replies are capped at 64 KiB** (`RESPONSE_TOO_LARGE`), fields (including the proxy `reason`) at 512 characters, and the proxy `provider` must be a short code. A non-string VIES `errorWrappers[0].error` or ABR `Message` no longer throws.
 - **Debug output no longer prints the tax ID** that passed the checksum.
 - **`maskTaxId` is safe for redaction:** masks astral (non-BMP) letters/digits, fully masks a value no longer than `visibleCount`, requires a single-character `maskChar` (falls back to `X`), and returns `''` for input over 256 characters.
-- **Worker:** requires `Content-Type: application/json` (415 otherwise) and ignores `X-Forwarded-For` for the rate-limit key unless `TRUSTED_IP_HEADER` names it.
+- **Worker:** requires `Content-Type: application/json` (415 otherwise) and keys the rate limit on `CF-Connecting-IP` only, or, when `TRUSTED_IP_HEADER` is set, on that header only (the two modes are exclusive).
 
 ### New features
 

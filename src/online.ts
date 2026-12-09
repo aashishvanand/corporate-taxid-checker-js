@@ -166,10 +166,17 @@ class RedirectError extends Error {}
  */
 async function readLimitedText(res: Response): Promise<string> {
     const declared = Number(res.headers?.get?.('content-length'));
-    if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) throw new ResponseTooLargeError('too large');
+    if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+        // Tell the transport to stop reading; not awaited, so a body whose cancel()
+        // never settles cannot hold the lookup past its timeout.
+        try { res.body?.cancel?.().catch(() => undefined); } catch { /* locked or absent */ }
+        throw new ResponseTooLargeError('too large');
+    }
     if (!res.body || typeof res.body.getReader !== 'function') {
+        // A custom fetch without a stream: the whole body is buffered by text(), so
+        // only the size check itself can be bounded. Counted in UTF-8 bytes.
         const text = await res.text();
-        if (text.length > MAX_RESPONSE_BYTES) throw new ResponseTooLargeError('too large');
+        if (new TextEncoder().encode(text).byteLength > MAX_RESPONSE_BYTES) throw new ResponseTooLargeError('too large');
         return text;
     }
     const reader = res.body.getReader();
@@ -182,7 +189,7 @@ async function readLimitedText(res: Response): Promise<string> {
             if (done) break;
             total += value.byteLength;
             if (total > MAX_RESPONSE_BYTES) {
-                await reader.cancel().catch(() => undefined);
+                reader.cancel().catch(() => undefined); // not awaited: see above
                 throw new ResponseTooLargeError('too large');
             }
             text += decoder.decode(value, { stream: true });

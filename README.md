@@ -114,8 +114,9 @@ await validateTaxId('BE', 'BE0417497106', { online: true, endpoint: 'https://tax
 ```
 
 `endpoint` must be the final URL: redirects are refused (`onlineReason: 'PROXY_REDIRECT'`) so a 3xx can't
-re-send the tax ID and `endpointHeaders` to another origin. Only ID types with a registry are ever sent, with or
+re-send the tax ID and `endpointHeaders` to another origin. `validateTaxId`, `validateTaxIds` and the Worker only ever send ID types with a registry, with or
 without an endpoint: personal IDs such as an Italian Codice Fiscale get `onlineStatus: 'not_supported'`.
+A direct `checkOnline` call skips that check, so pass it only IDs of a registry type (VAT numbers, ABNs).
 
 Online checks use the global `fetch`, so the library has **no runtime dependencies**.
 

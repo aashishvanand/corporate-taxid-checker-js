@@ -150,7 +150,9 @@ function checkDigit(digits: number[], method: StnrMethod, factors?: number[]): n
                 const prod = d * RP_FACTORS[i];
                 return acc + (prod >= 10 ? (prod % 10) + 1 : prod);
             }, 0);
-            check = (10 - (sum % 10)) % 10;
+            // Difference to the next *higher* multiple of 10, with no zero exception
+            // (unlike 6.5/6.6): a sum ending in 0 gives 10, which 6.1 says is never issued.
+            check = 10 - (sum % 10);
             break;
         }
         default:

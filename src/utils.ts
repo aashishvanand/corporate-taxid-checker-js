@@ -99,13 +99,16 @@ const MAX_MASK_INPUT = 256;
  */
 export function maskTaxId(taxId: string, visibleCount: number = 4, maskChar: string = 'X'): string {
     if (typeof taxId !== 'string' || !taxId) return '';
+    // At most 2 UTF-16 units per code point: longer input is rejected before any
+    // per-character work, and the array is only built for accepted input.
+    if (taxId.length > 2 * MAX_MASK_INPUT) return '';
     const chars = Array.from(taxId);
     if (chars.length > MAX_MASK_INPUT) return '';
     // A non-integer count (NaN, Infinity, 2.5) used to leak the whole ID: the slice below
     // silently became empty. Fall back to the documented default.
     if (!Number.isInteger(visibleCount)) visibleCount = 4;
     if (visibleCount < 0) visibleCount = 0;
-    if (typeof maskChar !== 'string' || Array.from(maskChar).length !== 1) {
+    if (typeof maskChar !== 'string' || maskChar.length > 2 || Array.from(maskChar).length !== 1) {
         maskChar = 'X';
     }
 
