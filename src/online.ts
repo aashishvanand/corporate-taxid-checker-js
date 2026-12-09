@@ -51,6 +51,9 @@ export interface OnlineCheckOptions {
     /**
      * Proxy endpoint. When set, the library POSTs `{ countryCode, taxId }` as JSON to this URL
      * and expects an {@link OnlineCheckResult} back. Required in browsers.
+     *
+     * This must be the final URL: redirects are refused (`PROXY_REDIRECT`), so a 307 cannot
+     * re-send the tax ID and `endpointHeaders` to another origin.
      */
     endpoint?: string;
     /**
@@ -78,6 +81,14 @@ const VIES_URL = 'https://ec.europa.eu/taxation_customs/vies/rest-api/check-vat-
 const ABR_URL = 'https://abr.business.gov.au/json/AbnDetails.aspx';
 
 const DEFAULT_TIMEOUT_MS = 10000;
+/** Upper bound for `timeoutMs`, so a bulk-worker slot cannot be held indefinitely. */
+export const MAX_TIMEOUT_MS = 60000;
+/** Registry and proxy replies are a few hundred bytes; refuse to buffer anything huge. */
+export const MAX_RESPONSE_BYTES = 64 * 1024;
+/** Longest value kept from any registry field (trader names and addresses included). */
+const MAX_FIELD_LENGTH = 512;
+/** Longest tax ID sent upstream; the longest supported format is about 20 characters. */
+const MAX_ONLINE_TAX_ID_LENGTH = 64;
 const MAX_RETRIES = 5;
 const RETRY_BASE_MS = 500;
 const RETRY_MAX_MS = 8000;
@@ -86,7 +97,8 @@ const RETRY_MAX_MS = 8000;
 type AttemptResult = OnlineCheckResult & { retryAfterMs?: number };
 
 function resolveTimeout(value: number | undefined): number {
-    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : DEFAULT_TIMEOUT_MS;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return DEFAULT_TIMEOUT_MS;
+    return Math.min(value, MAX_TIMEOUT_MS);
 }
 
 function resolveRetries(value: number | undefined): number {
@@ -122,7 +134,8 @@ const VIES_TRANSIENT = new Set([
 
 /** Returns the registry that handles a country code, if any. */
 export function getOnlineProvider(countryCode: string): 'vies' | 'abr' | null {
-    const code = countryCode.toUpperCase();
+    if (typeof countryCode !== 'string' || countryCode.length > 8) return null;
+    const code = countryCode.trim().toUpperCase();
     if (VIES_COUNTRIES[code]) return 'vies';
     if (code === 'AU') return 'abr';
     return null;
@@ -144,6 +157,46 @@ export function normalizeForVies(countryCode: string, taxId: string): string {
 }
 
 class TimeoutError extends Error {}
+class ResponseTooLargeError extends Error {}
+class RedirectError extends Error {}
+
+/**
+ * Reads a response body as text, failing once it exceeds {@link MAX_RESPONSE_BYTES}.
+ * `Content-Length` is only a fast path: the streamed byte count is authoritative.
+ */
+async function readLimitedText(res: Response): Promise<string> {
+    const declared = Number(res.headers?.get?.('content-length'));
+    if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) throw new ResponseTooLargeError('too large');
+    if (!res.body || typeof res.body.getReader !== 'function') {
+        const text = await res.text();
+        if (text.length > MAX_RESPONSE_BYTES) throw new ResponseTooLargeError('too large');
+        return text;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let total = 0;
+    let text = '';
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > MAX_RESPONSE_BYTES) {
+                await reader.cancel().catch(() => undefined);
+                throw new ResponseTooLargeError('too large');
+            }
+            text += decoder.decode(value, { stream: true });
+        }
+        return text + decoder.decode();
+    } finally {
+        try { reader.releaseLock(); } catch { /* released by cancel */ }
+    }
+}
+
+/** Parses a size-limited JSON body; a non-JSON body (HTML maintenance page) throws SyntaxError. */
+async function readLimitedJson(res: Response): Promise<unknown> {
+    return JSON.parse(await readLimitedText(res));
+}
 
 /**
  * Runs `fetch` and `consume` inside one timeout/abort scope.
@@ -171,6 +224,11 @@ async function withTimeout<T>(
     }
     try {
         const res = await doFetch(url, { ...init, signal: controller.signal });
+        // `redirect: 'error'` makes spec-compliant fetches reject; this also covers custom
+        // fetch implementations that hand back the 3xx (or an opaque redirect) instead.
+        if (init.redirect === 'error' && (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400))) {
+            throw new RedirectError('redirect');
+        }
         return await consume(res);
     } catch (err) {
         if (timedOut) throw new TimeoutError('timeout');
@@ -184,7 +242,18 @@ async function withTimeout<T>(
 function cleanField(v: unknown): string | undefined {
     if (typeof v !== 'string') return undefined;
     const t = v.trim();
-    return t && t !== '---' ? t : undefined;
+    if (!t || t === '---') return undefined;
+    return t.length > MAX_FIELD_LENGTH ? t.substring(0, MAX_FIELD_LENGTH) : t;
+}
+
+/** Machine-readable codes only: anything else from a registry is replaced, never passed on. */
+function cleanCode(v: unknown): string | undefined {
+    return typeof v === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(v) ? v : undefined;
+}
+
+/** True if `err` is a JSON syntax error (a non-JSON body), not an aborted or failed read. */
+function isSyntaxError(err: unknown): boolean {
+    return err instanceof SyntaxError || (err as Error)?.name === 'SyntaxError';
 }
 
 async function checkVies(countryCode: string, taxId: string, opts: OnlineCheckOptions): Promise<OnlineCheckResult> {
@@ -198,18 +267,19 @@ async function checkVies(countryCode: string, taxId: string, opts: OnlineCheckOp
         if (!res.ok) return withRetryAfter({ status: 'unavailable', provider: 'vies', reason: `HTTP_${res.status}` }, res.headers.get('retry-after'));
         let body: any;
         try {
-            body = await res.json();
+            body = await readLimitedJson(res);
         } catch (err) {
             // A 200 with an HTML maintenance page is not a network failure; an aborted
             // body read still is, and must surface as TIMEOUT.
-            if (err instanceof SyntaxError || (err as Error)?.name === 'SyntaxError') {
+            if (isSyntaxError(err)) {
                 return { status: 'unavailable', provider: 'vies', reason: 'UNEXPECTED_RESPONSE' };
             }
             throw err;
         }
 
         if (body && body.actionSucceed === false) {
-            const code = body.errorWrappers?.[0]?.error || 'UNKNOWN';
+            const wrappers = Array.isArray(body.errorWrappers) ? body.errorWrappers : [];
+            const code = cleanCode(wrappers[0]?.error) || 'UNKNOWN';
             if (code === 'INVALID_INPUT') return { status: 'invalid', provider: 'vies', reason: code };
             return { status: 'unavailable', provider: 'vies', reason: code };
         }
@@ -239,7 +309,7 @@ async function checkAbr(taxId: string, opts: OnlineCheckOptions): Promise<Online
         if (!res.ok) return withRetryAfter({ status: 'unavailable', provider: 'abr', reason: `HTTP_${res.status}` }, res.headers.get('retry-after'));
 
         // Response is JSONP: c({...})
-        const text = await res.text();
+        const text = await readLimitedText(res);
         const json = text.substring(text.indexOf('(') + 1, text.lastIndexOf(')'));
         let body: any;
         try {
@@ -252,7 +322,7 @@ async function checkAbr(taxId: string, opts: OnlineCheckOptions): Promise<Online
         }
 
         if (!body.Abn) {
-            const msg: string = body.Message || '';
+            const msg = cleanField(body.Message) ?? '';
             if (/GUID/i.test(msg)) return { status: 'unavailable', provider: 'abr', reason: 'ABR_GUID_INVALID' };
             return { status: 'invalid', provider: 'abr', reason: msg || 'NOT_FOUND' };
         }
@@ -285,7 +355,7 @@ function sanitizeProxyResponse(body: unknown): OnlineCheckResult {
     }
 
     const result: OnlineCheckResult = { status: raw.status as OnlineStatus };
-    const provider = cleanField(raw.provider);
+    const provider = cleanCode(raw.provider);
     if (provider) result.provider = provider;
 
     if (raw.details && typeof raw.details === 'object') {
@@ -300,6 +370,7 @@ function sanitizeProxyResponse(body: unknown): OnlineCheckResult {
         if (Object.keys(details).length > 0) result.details = details;
     }
 
+    // Free text is allowed (ABR's "invalid" reasons are sentences); only strings, length-capped.
     const reason = cleanField(raw.reason);
     if (reason) result.reason = reason;
     return result;
@@ -314,13 +385,15 @@ async function checkViaEndpoint(countryCode: string, taxId: string, opts: Online
             ...opts.endpointHeaders,
         },
         body: JSON.stringify({ countryCode, taxId }),
+        // Never follow a redirect: it would re-send the tax ID and any auth header elsewhere.
+        redirect: 'error',
     }, opts, async (res) => {
         if (!res.ok) return withRetryAfter({ status: 'unavailable', reason: `PROXY_HTTP_${res.status}` }, res.headers.get('retry-after'));
         let body: unknown;
         try {
-            body = await res.json();
+            body = await readLimitedJson(res);
         } catch (err) {
-            if (err instanceof SyntaxError || (err as Error)?.name === 'SyntaxError') return { status: 'unavailable', reason: 'PROXY_UNEXPECTED_RESPONSE' };
+            if (isSyntaxError(err)) return { status: 'unavailable', reason: 'PROXY_UNEXPECTED_RESPONSE' };
             throw err;
         }
         return sanitizeProxyResponse(body);
@@ -341,6 +414,23 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) 
     const timer = setTimeout(done, ms);
     signal.addEventListener('abort', done, { once: true });
 });
+
+/** Whether an `unavailable` answer is worth retrying. Only ever runs regexes on strings. */
+function isTransient(result: OnlineCheckResult): boolean {
+    if (result.status !== 'unavailable') return false;
+    const reason = result.reason;
+    if (reason === undefined) return true;
+    if (typeof reason !== 'string') return false;
+    return reason === 'TIMEOUT' || reason === 'NETWORK_ERROR'
+        || VIES_TRANSIENT.has(reason) || /^(PROXY_)?HTTP_(429|5\d\d)$/.test(reason);
+}
+
+/** Node/undici rejects `redirect: 'error'` with a TypeError whose cause mentions the redirect. */
+function isRedirectRejection(err: unknown): boolean {
+    const e = err as { message?: unknown; cause?: { message?: unknown } } | null;
+    const text = `${typeof e?.message === 'string' ? e.message : ''} ${typeof e?.cause?.message === 'string' ? e.cause.message : ''}`;
+    return /redirect/i.test(text);
+}
 
 /** Exponential backoff (capped) with jitter, unless the registry sent Retry-After. */
 function retryDelay(attempt: number, retryAfterMs: number | undefined): number {
@@ -364,7 +454,13 @@ export async function checkOnline(
     taxId: string,
     options: OnlineCheckOptions = {}
 ): Promise<OnlineCheckResult> {
-    const code = countryCode.toUpperCase();
+    if (typeof countryCode !== 'string' || countryCode.length > 8) return { status: 'not_supported' };
+    if (typeof taxId !== 'string' || taxId.length > MAX_ONLINE_TAX_ID_LENGTH || !taxId.trim()) {
+        return { status: 'invalid', reason: 'INVALID_INPUT' };
+    }
+    if (!options || typeof options !== 'object') options = {};
+    const code = countryCode.trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) return { status: 'not_supported' };
     const provider = getOnlineProvider(code);
     if (!provider && !options.endpoint) return { status: 'not_supported' };
 
@@ -384,17 +480,14 @@ export async function checkOnline(
             else last = await checkAbr(taxId, options);
         } catch (err) {
             if (options.signal?.aborted) return { status: 'unavailable', provider: provider || undefined, reason: 'ABORTED' };
-            last = {
-                status: 'unavailable',
-                provider: provider || undefined,
-                reason: err instanceof TimeoutError ? 'TIMEOUT' : 'NETWORK_ERROR',
-            };
+            const reason = err instanceof TimeoutError ? 'TIMEOUT'
+                : err instanceof ResponseTooLargeError ? 'RESPONSE_TOO_LARGE'
+                : err instanceof RedirectError || (options.endpoint && isRedirectRejection(err)) ? 'PROXY_REDIRECT'
+                : 'NETWORK_ERROR';
+            last = { status: 'unavailable', provider: provider || undefined, reason };
         }
         retryAfterMs = last.retryAfterMs;
-        const transient = last.status === 'unavailable'
-            && (last.reason === undefined || last.reason === 'TIMEOUT' || last.reason === 'NETWORK_ERROR'
-                || VIES_TRANSIENT.has(last.reason) || /^(PROXY_)?HTTP_(429|5\d\d)$/.test(last.reason));
-        if (!transient) break;
+        if (!isTransient(last)) break;
     }
     const { retryAfterMs: _retryAfterMs, ...result } = last;
     return result;

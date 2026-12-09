@@ -22,24 +22,26 @@ function weightedSum(value: string, { alphabet = '0123456789ABCDEFGHIJKLMNOPQRST
     }, 0);
 }
 
+/** Language suffixes of a Swiss VAT number: German, French, Italian, Romansh. */
+const CH_VAT_SUFFIXES = ['MWST', 'TVA', 'IVA', 'TPV'];
+
+/**
+ * Swiss VAT number: the UID (CHE + 8 digits + check digit) plus a language suffix.
+ * Accepts every form the regex allows ("CHE-123456789MWST", "CHE-123.456.789 MWST",
+ * "CHE123456789TVA"): separators are dropped before the UID and suffix are split.
+ */
 function validate_ch_vat(vat: string, debug: boolean = false): boolean {
-    if (vat.length !== 15 && vat.length !== 16) {
-        if (debug) { console.log("Invalid length"); }
+    const value = vat.toUpperCase().replace(/[\s.-]/g, '');
+    const m = /^(CHE\d{9})([A-Z]+)$/.exec(value);
+    if (!m) {
+        if (debug) { console.log("Invalid Format"); }
         return false;
     }
-
-    const front = vat.slice(0, 12);
-    const sufix = vat.slice(12);
-    if (!['MWST', 'TVA', 'IVA', 'TPV'].includes(sufix)) {
+    if (!CH_VAT_SUFFIXES.includes(m[2])) {
         if (debug) { console.log("Invalid Component"); }
         return false;
     }
-
-    if (!uidValidate(front, debug)) {
-        return false;
-    }
-
-    return true;
+    return uidValidate(m[1], debug);
 }
 
 function uidValidate(uid: string, debug: boolean = false): boolean {
@@ -47,7 +49,7 @@ function uidValidate(uid: string, debug: boolean = false): boolean {
         if (debug) { console.log("Invalid length"); }
         return false;
     }
-    if (!uid.startsWith('CHE') || isNaN(Number(uid.slice(3)))) {
+    if (!/^CHE\d{9}$/.test(uid)) {
         if (debug) { console.log("Invalid Format"); }
         return false;
     }

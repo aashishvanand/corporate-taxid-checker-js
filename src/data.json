@@ -439,7 +439,7 @@
             {
                 "label": "Switzerland VAT number",
                 "type": "ch_vat",
-                "regex": "^CHE-\\d{9}(MWST|TVA|IVA)$|^CHE-\\d{3}\\.\\d{3}\\.\\d{3} [A-Z]+$",
+                "regex": "^CHE-\\d{9}(MWST|TVA|IVA|TPV)$|^CHE-\\d{3}\\.\\d{3}\\.\\d{3} (MWST|TVA|IVA|TPV)$",
                 "checksum": true
             }
         ]
@@ -591,7 +591,7 @@
             {
                 "label": "German tax number",
                 "type": "de_stnr",
-                "regex": "^[1-9]\\d{9,12}$",
+                "regex": "^\\d{10,11}$|^\\d{13}$|^\\d{2,3}/\\d{3,4}/\\d{4,5}$|^\\d{5}/\\d{5}$|^\\d{2,3} \\d{3} \\d{5}$",
                 "checksum": true,
                 "online": false
             },
@@ -769,7 +769,9 @@
                 "label": "Northern Ireland VAT number",
                 "type": "eu_vat",
                 "regex": "^XI([0-9]{9}([0-9]{3})?)$",
-                "checksum": true
+                "checksum": true,
+                "online": true,
+                "onlineCountry": "XI"
             },
             {
                 "label": "United Kingdom VAT number",

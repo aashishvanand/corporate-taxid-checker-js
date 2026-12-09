@@ -1,4 +1,10 @@
-import validateTaxId, { validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId } from '../src/index';
+import rawValidateTaxId, { validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId } from '../src/index';
+import type { TaxIdValidationResult } from '../src/index';
+
+// Nearly every case below reads result fields directly; the "Country code not found" string
+// return is asserted explicitly where it matters. Typed as the object result so tsc can check the file.
+const validateTaxId = (...args: Parameters<typeof rawValidateTaxId>) =>
+    rawValidateTaxId(...args) as Promise<TaxIdValidationResult>;
 
 // ============================================================================
 // Andorra (AD)

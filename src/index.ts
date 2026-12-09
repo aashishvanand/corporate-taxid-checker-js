@@ -1,8 +1,8 @@
-import rawData from './data.json';
 import { sanitize, maskTaxId } from './utils';
-import { checkOnline, getOnlineProvider } from './online';
-import { validators } from './validators';
-import type { ValidatorModule } from './validators';
+import { checkOnline } from './online';
+import {
+    countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
+} from './match';
 import type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus } from './online';
 
 export type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus };
@@ -21,9 +21,17 @@ export interface ValidateOptions extends OnlineCheckOptions {
     strict?: boolean;
     /** Log validation steps to the console. */
     debug?: boolean;
-    /** Max simultaneous registry lookups in {@link validateTaxIds}. Default 5. */
+    /** Max simultaneous registry lookups in {@link validateTaxIds}. Default 5, capped at 50. */
     concurrency?: number;
+    /**
+     * Largest batch {@link validateTaxIds} accepts. Larger batches reject with a RangeError
+     * before any validation or registry call. Default: no limit.
+     */
+    maxItems?: number;
 }
+
+/** Upper bound for `concurrency`: VIES rate-limits aggressively, and so do most proxies. */
+const MAX_CONCURRENCY = 50;
 
 function resolveOptions(options: boolean | ValidateOptions | undefined, debug: boolean): ValidateOptions {
     if (typeof options === 'object' && options !== null) {
@@ -121,25 +129,6 @@ export interface TaxIdTypeInfo {
     hasOnlineCheck: boolean;
 }
 
-interface CountryEntry {
-    label: string;
-    type: string;
-    regex: string;
-    checksum: boolean;
-    online: boolean;
-}
-
-interface CountryData {
-    Country: string;
-    ISOCountryCode: string;
-    data: CountryEntry[];
-}
-
-const data = rawData as unknown as CountryData[];
-
-/** Reject absurd input up front: the longest supported formats are ~20 characters. */
-const MAX_TAX_ID_LENGTH = 64;
-
 /** Normal result for an unusable input (wrong type, oversized), never a thrown TypeError. */
 function invalidInputResult(onlineRequested: boolean): TaxIdValidationResult {
     return {
@@ -151,106 +140,6 @@ function invalidInputResult(onlineRequested: boolean): TaxIdValidationResult {
         onlineCheck: false,
         onlineStatus: onlineRequested ? 'skipped' : 'not_requested',
     };
-}
-
-// Territory aliasing: map overseas territories to parent country validation rules
-const territoryAliases: Record<string, string> = {
-    // French overseas territories → France
-    GF: 'FR', // French Guiana
-    GP: 'FR', // Guadeloupe
-    MQ: 'FR', // Martinique
-    RE: 'FR', // Réunion
-    YT: 'FR', // Mayotte
-    PM: 'FR', // Saint Pierre and Miquelon
-    WF: 'FR', // Wallis and Futuna
-    BL: 'FR', // Saint Barthélemy
-    NC: 'FR', // New Caledonia
-    PF: 'FR', // French Polynesia
-    // British territories → United Kingdom
-    JE: 'GB', // Jersey (if not already present)
-    // Åland Islands → Finland
-    AX: 'FI',
-    // Dutch territories → Netherlands
-    BQ: 'NL', // Bonaire, Sint Eustatius, Saba
-};
-
-// Build a Map for O(1) country lookup instead of linear .find()
-const countryMap = new Map<string, CountryData>();
-for (const item of data) {
-    countryMap.set(item.ISOCountryCode, item);
-}
-
-// Cache compiled RegExp objects and validator modules
-const regexCache = new Map<string, RegExp>();
-const moduleCache = new Map<string, ValidatorModule | null>();
-
-function getCompiledRegex(pattern: string | undefined): RegExp | null {
-    if (!pattern) return null;
-    let cached = regexCache.get(pattern);
-    if (!cached) {
-        cached = new RegExp(pattern);
-        regexCache.set(pattern, cached);
-    }
-    return cached;
-}
-
-function getValidatorModule(countryCode: string): ValidatorModule | null {
-    const key = countryCode.toUpperCase();
-    const cached = moduleCache.get(key);
-    if (cached !== undefined) return cached;
-    // Static registry (see `src/validators/index.ts`) so bundlers can tree-shake and
-    // Workers/browsers can run the full offline validation without `require`.
-    const mod = validators[key] ?? null;
-    moduleCache.set(key, mod);
-    return mod;
-}
-
-/**
- * Inputs a checksum validator may accept for a matched entry.
- *
- * Most validators expect the bare national payload, but the country regex often allows an
- * explicit prefix (e.g. "DE136695976"). Stripping is only safe when the prefix really is
- * part of the format: an ID such as the Indian PAN "INAPL1234C" also starts with its
- * country code, and blindly removing "IN" turns a valid PAN into a failed one. Try the
- * stripped value first (the historical behaviour, needed by validators that do not strip
- * the prefix themselves) and fall back to the value as matched.
- */
-function getChecksumCandidates(countryCode: string, taxId: string): string[] {
-    // CH handles its own "CHE-" prefix, which is not the ISO code
-    if (countryCode === 'CH') return [taxId];
-    const separators = /[\s./-]/g;
-    const full = taxId.replace(separators, '');
-    if (taxId.toUpperCase().startsWith(countryCode)) {
-        const stripped = taxId.substring(countryCode.length).replace(separators, '');
-        if (stripped && stripped !== full) return [stripped, full];
-    }
-    return [full];
-}
-
-/** Runs an entry's checksum over every candidate input; true if any candidate passes. */
-function runEntryChecksum(countryCode: string, entry: CountryEntry, taxId: string, debug: boolean): boolean {
-    const countryModule = getValidatorModule(countryCode);
-    if (!countryModule) {
-        if (debug) console.error('Error loading validator module for', countryCode);
-        return false;
-    }
-    const functionName = `validate_${entry.type}`;
-    if (typeof countryModule[functionName] !== 'function') {
-        if (debug) console.error('Checksum function not found:', functionName);
-        return false;
-    }
-    for (const candidate of getChecksumCandidates(countryCode, taxId)) {
-        try {
-            if (countryModule[functionName](candidate, debug) === true) {
-                if (debug) console.log('Checksum Validation Result:', true, candidate);
-                return true;
-            }
-        } catch (err) {
-            if (debug) console.error('Error in checksum validation', err);
-        }
-    }
-    if (debug) console.log('Checksum Validation Result:', false);
-    return false;
 }
 
 /**
@@ -298,71 +187,11 @@ async function validateTaxId(
     // User input is routinely lower-case, padded, or pasted with a trailing newline.
     // Normalise before the regex; checksum validators are case-insensitive by contract.
     taxId = taxId.trim().toUpperCase();
-    let code = countryCode.toUpperCase();
 
-    // Resolve territory aliases
-    if (territoryAliases[code]) {
-        if (debug) {
-            console.log(`Territory alias: ${code} → ${territoryAliases[code]}`);
-        }
-        code = territoryAliases[code];
-    }
-
-    const countryData = countryMap.get(code);
-
-    if (!countryData) {
-        if (debug) {
-            console.log('No entries found for country');
-        }
-        return 'Country code not found';
-    }
-
-    let regexValid = false;
-    let checkSumCheckPresent = false;
-    let checkSumValid = false;
-    let onlineCheckPresent = false;
-    let matchedType: string | undefined;
-    let matchedLabel: string | undefined;
-
-    // Several entries can match one value (GB historically had a bare-digit eu_vat entry
-    // alongside gb_vat). Keep the first match, but prefer a later entry whose checksum
-    // passes instead of letting a checksum-less or failing entry short-circuit the loop.
-    const matches: Array<{
-        entry: CountryEntry;
-        checkSumCheckPresent: boolean;
-        checkSumValid: boolean;
-    }> = [];
-    for (const entry of countryData.data) {
-        const regex = getCompiledRegex(entry.regex);
-        if (!regex || !regex.test(taxId)) continue;
-
-        const hasChecksum = entry.checksum;
-        const checksumPassed = hasChecksum ? runEntryChecksum(code, entry, taxId, debug) : false;
-        if (debug) {
-            console.log('Entity Type', entry.type);
-            console.log('Regex Match:', true);
-            console.log('Checksum Validation Required:', hasChecksum);
-        }
-        matches.push({ entry, checkSumCheckPresent: hasChecksum, checkSumValid: checksumPassed });
-
-        // A passing checksum is the best possible outcome. Otherwise keep looking: an
-        // overlapping entry may carry the checksum this one lacks.
-        if (checksumPassed) break;
-    }
-
-    // Prefer a match that actually proves the check digit; then a match with no checksum
-    // to run; only then a failed checksum (which leaves the ID invalid).
-    const chosen = matches.find((m) => m.checkSumCheckPresent && m.checkSumValid)
-        ?? matches.find((m) => !m.checkSumCheckPresent)
-        ?? matches[0];
-    if (chosen) {
-        regexValid = true;
-        checkSumCheckPresent = chosen.checkSumCheckPresent;
-        checkSumValid = chosen.checkSumValid;
-        onlineCheckPresent = !!(chosen.entry.online && getOnlineProvider(code) !== null);
-        matchedType = chosen.entry.type;
-        matchedLabel = chosen.entry.label;
-    }
+    const match = matchTaxId(countryCode, taxId, debug);
+    if (!match) return 'Country code not found';
+    const { regexValid, checkSumCheckPresent, onlineCheckPresent, matchedType, matchedLabel } = match;
+    const checkSumValid = match.checkSum;
 
     const localValid = regexValid && (!checkSumCheckPresent || checkSumValid);
 
@@ -377,7 +206,8 @@ async function validateTaxId(
             // VIES as a VAT number, come back "invalid", and wrongly fail validation.
             online = { status: 'not_supported' };
         } else {
-            online = await checkOnline(code, taxId, opts);
+            // The matched entry decides the registry (e.g. XI for a Northern Ireland number under GB)
+            online = await checkOnline(match.onlineCountry as string, taxId, opts);
         }
         if (debug) {
             // Do not print registry details: they contain the trader's name and address.
@@ -436,15 +266,25 @@ async function validateTaxIds(
 ): Promise<BulkValidationResult[]> {
     const opts = resolveOptions(options, debug);
     if (!Array.isArray(items)) return [];
-    const run = (item: BulkValidationItem): Promise<BulkValidationResult> => {
+    const maxItems = opts.maxItems;
+    if (typeof maxItems === 'number' && Number.isFinite(maxItems) && maxItems >= 0 && items.length > maxItems) {
+        throw new RangeError(`validateTaxIds: ${items.length} items exceeds maxItems (${maxItems})`);
+    }
+    const run = async (item: BulkValidationItem): Promise<BulkValidationResult> => {
         // A malformed item must not reject the whole batch.
-        const countryCode = item && typeof item.countryCode === 'string' ? item.countryCode : '';
-        const taxId = item && typeof item.taxId === 'string' ? item.taxId : '';
-        return validateTaxId(countryCode, taxId, opts).then((result) => ({
-            countryCode,
-            taxId,
-            result
-        }));
+        let countryCode = '';
+        let taxId = '';
+        let result: TaxIdValidationResult | string;
+        try {
+            countryCode = item && typeof item.countryCode === 'string' ? item.countryCode : '';
+            taxId = item && typeof item.taxId === 'string' ? item.taxId : '';
+            result = await validateTaxId(countryCode, taxId, opts);
+        } catch {
+            // One unexpected failure (a throwing custom fetch, a validator bug) costs only this
+            // item: the rest of the batch still gets its results.
+            result = 'Validation failed';
+        }
+        return { countryCode, taxId, result };
     };
 
     if (!opts.online) return Promise.all(items.map(run));
@@ -458,7 +298,8 @@ async function validateTaxIds(
         }
     };
     const requested = opts.concurrency;
-    const limit = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 ? requested : 5;
+    const limit = typeof requested === 'number' && Number.isInteger(requested) && requested > 0
+        ? Math.min(requested, MAX_CONCURRENCY) : 5;
     const n = Math.max(1, Math.min(limit, items.length));
     await Promise.all(Array.from({ length: n }, worker));
     return results;
@@ -495,8 +336,8 @@ function getSupportedCountries(): string[] {
  * ```
  */
 function isCountrySupported(countryCode: string): boolean {
-    if (typeof countryCode !== 'string') return false;
-    const code = countryCode.toUpperCase();
+    const code = normalizeCountryCode(countryCode);
+    if (!code) return false;
     return countryMap.has(code) || code in territoryAliases;
 }
 
@@ -515,11 +356,9 @@ function isCountrySupported(countryCode: string): boolean {
  * ```
  */
 function getTaxIdInfo(countryCode: string): TaxIdTypeInfo[] | string {
-    if (typeof countryCode !== 'string') return 'Country code not found';
-    let code = countryCode.toUpperCase();
-    if (territoryAliases[code]) {
-        code = territoryAliases[code];
-    }
+    const normalized = normalizeCountryCode(countryCode);
+    if (!normalized) return 'Country code not found';
+    const code = resolveCountry(normalized);
     const countryData = countryMap.get(code);
     if (!countryData) {
         return 'Country code not found';
@@ -528,7 +367,7 @@ function getTaxIdInfo(countryCode: string): TaxIdTypeInfo[] | string {
         label: entry.label,
         type: entry.type,
         hasChecksum: entry.checksum,
-        hasOnlineCheck: !!(entry.online && getOnlineProvider(code) !== null)
+        hasOnlineCheck: entryOnlineCountry(code, entry) !== null
     }));
 }
 

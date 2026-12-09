@@ -94,6 +94,13 @@ await validateTaxId('DE', 'DE136695976', {
     endpoint: undefined, // proxy URL — required in browsers, see below
     endpointHeaders: {}  // extra headers for the proxy (e.g. an auth token)
 });
+// timeoutMs is capped at 60000. Registry and proxy replies over 64 KiB resolve
+// `unavailable` / `RESPONSE_TOO_LARGE`.
+
+// Northern Ireland VAT numbers are checked with VIES as XI, under 'GB' or 'XI'
+await validateTaxId('GB', 'XI123456782', true);
+// The VIES prefix EL works as an alias for Greece
+await validateTaxId('EL', 'EL094014201', true);
 
 // Or call the registry directly
 const { checkOnline } = require('corporate-taxid-checker-js');
@@ -106,11 +113,15 @@ await checkOnline('GR', 'EL094014201'); // { status: 'valid', provider: 'vies', 
 await validateTaxId('BE', 'BE0417497106', { online: true, endpoint: 'https://taxid-online-check.<you>.workers.dev/check' });
 ```
 
+`endpoint` must be the final URL: redirects are refused (`onlineReason: 'PROXY_REDIRECT'`) so a 3xx can't
+re-send the tax ID and `endpointHeaders` to another origin. Only ID types with a registry are ever sent, with or
+without an endpoint: personal IDs such as an Italian Codice Fiscale get `onlineStatus: 'not_supported'`.
+
 Online checks use the global `fetch`, so the library has **no runtime dependencies**.
 
 ### Bulk Validation
 
-Validate multiple tax IDs in a single call. Offline validations run in parallel; online lookups are limited to `concurrency` (default 5) at a time because VIES rate-limits.
+Validate multiple tax IDs in a single call. Offline validations run in parallel; online lookups are limited to `concurrency` (default 5, at most 50) at a time because VIES rate-limits. Set `maxItems` to reject larger batches with a `RangeError` before any work starts. An item that fails unexpectedly gets `result: 'Validation failed'` without affecting the rest of the batch.
 
 ```javascript
 const results = await validateTaxIds([
@@ -172,7 +183,7 @@ Returns `TaxIdValidationResult`:
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `items` | `Array<{countryCode, taxId}>` | required | Array of tax IDs to validate |
-| `options` | `boolean \| ValidateOptions` | `false` | As above, plus `concurrency` (default 5) for online lookups |
+| `options` | `boolean \| ValidateOptions` | `false` | As above, plus `concurrency` (default 5, max 50) for online lookups and `maxItems` (no default) |
 | `debug` | boolean | `false` | Enable debug logging to console |
 
 Returns `Array<{ countryCode, taxId, result }>` where `result` is a `TaxIdValidationResult` or an error string.

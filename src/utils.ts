@@ -82,35 +82,48 @@ export function sanitize(input: string): [string, string | null] {
     return [value, null];
 }
 
+/** Longest input {@link maskTaxId} will process (in code points). */
+const MAX_MASK_INPUT = 256;
+
 /**
  * Mask a tax ID for display, showing only the last `visibleCount` characters.
  * Non-alphanumeric characters (separators) are preserved in place.
  * Example: maskTaxId('ATU62123456', 4) => 'XXXXXXX3456'
- * Example: maskTaxId('20-1234567-01', 4) => 'XX-XXXXXXX-01' (preserving dashes, last 4 alnum)
+ * Example: maskTaxId('20-1234567-01', 4) => 'XX-XXXXX67-01' (preserving dashes, last 4 alnum)
+ *
+ * Safe for redaction:
+ * - works on Unicode code points, so astral letters/digits are masked like any other;
+ * - when `visibleCount` would reveal every letter/digit (a short value), everything is masked;
+ * - `maskChar` must be a single character (code point), otherwise 'X' is used;
+ * - input longer than 256 characters returns '' rather than a partially masked value.
  */
 export function maskTaxId(taxId: string, visibleCount: number = 4, maskChar: string = 'X'): string {
     if (typeof taxId !== 'string' || !taxId) return '';
+    const chars = Array.from(taxId);
+    if (chars.length > MAX_MASK_INPUT) return '';
     // A non-integer count (NaN, Infinity, 2.5) used to leak the whole ID: the slice below
     // silently became empty. Fall back to the documented default.
     if (!Number.isInteger(visibleCount)) visibleCount = 4;
     if (visibleCount < 0) visibleCount = 0;
-
-    // Find all letter/digit character positions. Unicode-aware, so accented letters
-    // (Ä, Ñ, …) are masked instead of being treated as separators and left in the clear.
-    const alnumPattern = /[\p{L}\p{N}]/u;
-    const alnumPositions: number[] = [];
-    for (let i = 0; i < taxId.length; i++) {
-        if (alnumPattern.test(taxId[i])) {
-            alnumPositions.push(i);
-        }
+    if (typeof maskChar !== 'string' || Array.from(maskChar).length !== 1) {
+        maskChar = 'X';
     }
 
-    const maskUpTo = alnumPositions.length - visibleCount;
-    const maskedPositions = new Set(alnumPositions.slice(0, Math.max(0, maskUpTo)));
+    // Letter/digit positions. Unicode-aware, so accented letters (Ä, Ñ, …) and astral
+    // characters are masked instead of being treated as separators and left in the clear.
+    const alnumPattern = /^[\p{L}\p{N}]$/u;
+    const alnumPositions: number[] = [];
+    for (let i = 0; i < chars.length; i++) {
+        if (alnumPattern.test(chars[i])) alnumPositions.push(i);
+    }
+
+    // A value no longer than the visible part would otherwise be shown in full.
+    const maskCount = visibleCount >= alnumPositions.length ? alnumPositions.length : alnumPositions.length - visibleCount;
+    const maskedPositions = new Set(alnumPositions.slice(0, maskCount));
 
     let result = '';
-    for (let i = 0; i < taxId.length; i++) {
-        result += maskedPositions.has(i) ? maskChar : taxId[i];
+    for (let i = 0; i < chars.length; i++) {
+        result += maskedPositions.has(i) ? maskChar : chars[i];
     }
     return result;
 }

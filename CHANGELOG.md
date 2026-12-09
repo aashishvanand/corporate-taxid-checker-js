@@ -1,5 +1,32 @@
 # Changelog
 
+## [3.1.0] - 2026-12-09
+
+### Security and privacy
+
+- **Personal IDs are never sent to a registry.** The online decision is made per *matched entry*, in the library and the Worker alike (shared in `src/match.ts`). A valid IT Codice Fiscale, SE personnummer, DE Steuernummer, AU TFN and similar get `not_supported` from the Worker instead of reaching VIES/ABR.
+- **Proxy redirects are refused** (`redirect: 'error'`, reason `PROXY_REDIRECT`), so a 307 can no longer re-send the tax ID and `endpointHeaders` to another origin.
+- **Registry replies are capped at 64 KiB** (`RESPONSE_TOO_LARGE`), fields (including the proxy `reason`) at 512 characters, and the proxy `provider` must be a short code. A non-string VIES `errorWrappers[0].error` or ABR `Message` no longer throws.
+- **Debug output no longer prints the tax ID** that passed the checksum.
+- **`maskTaxId` is safe for redaction:** masks astral (non-BMP) letters/digits, fully masks a value no longer than `visibleCount`, requires a single-character `maskChar` (falls back to `X`), and returns `''` for input over 256 characters.
+- **Worker:** requires `Content-Type: application/json` (415 otherwise) and ignores `X-Forwarded-For` for the rate-limit key unless `TRUSTED_IP_HEADER` names it.
+
+### New features
+
+- **Northern Ireland online checks:** `XI…` numbers are checked with VIES as `XI`, whether passed with `GB` or `XI`.
+- **`EL` alias for Greece** (the VIES prefix) in validation and discovery.
+- **`maxItems`** for `validateTaxIds`: larger batches reject with a `RangeError` before any work.
+
+### Bug fixes
+
+- **One failing bulk item no longer rejects the whole batch**; it gets `result: 'Validation failed'`.
+- **`checkOnline` validates its input:** non-string or malformed country codes resolve `not_supported`; non-string, empty or over-64-character tax IDs resolve `invalid` / `INVALID_INPUT` without a request.
+- **Country codes are trimmed** in `validateTaxId`, `isCountrySupported` and `getTaxIdInfo` (as the README already said), and oversized ones are rejected before uppercasing.
+- **`timeoutMs` is capped at 60 s** and `concurrency` at 50.
+- **CH VAT checksum works again.** The parser rejected every form the regex accepts (`CHE-123456789MWST`, `CHE-123.456.789 MWST`); it now drops separators, splits the UID from the suffix, and accepts the Romansh `TPV` suffix. The regex no longer accepts arbitrary suffixes.
+- **DE Steuernummer check digits are verified** with the official ELSTER algorithms (2er-Verfahren for BW/HE/SH, modified 11er for RP, 11er for the other states incl. NRW and Berlin A/B), plus ELSTER's formal rules (Bezirk 000/998/999, NRW UUUP > 0009). Before, any number with a valid regional layout passed with `checkSum: true`. Printed forms with slashes or spaces (`198/815/08152`, `053 815 08158`) and Hessen numbers without the leading 0 are accepted. The 13-digit ELSTER form is checked exactly. A printed 10/11-digit number does not say which state issued it, so it passes if any state with that layout accepts it; on the spec's examples that still lets about 20% of wrong check digits through. Numbers are not checked against the list of real tax offices, so e.g. `99999999999` still passes as NRW (its check digit is correct).
+- **FR VAT alphanumeric keys are verified** (python-stdnum's algorithm) instead of being accepted unchecked: `FRZZ123456789` is no longer `checkSum: true`.
+
 ## [3.0.0] - 2026-11-17
 
 ### Breaking Changes
