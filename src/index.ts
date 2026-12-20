@@ -1,4 +1,5 @@
 import { sanitize, maskTaxId } from './utils';
+import { normalizeTaxId, formatTaxId } from './format';
 import { checkOnline } from './online';
 import {
     countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
@@ -28,6 +29,12 @@ export interface ValidateOptions extends OnlineCheckOptions {
      * before any validation or registry call. Default: no limit.
      */
     maxItems?: number;
+    /**
+     * Opt-in country-aware normalization before matching (e.g. `"11222333000181"` →
+     * `"11.222.333/0001-81"` for BR, `"33 102 417 032"` → `"33102417032"` for AU).
+     * Default `'none'` preserves strict matching.
+     */
+    normalize?: 'none' | 'auto';
 }
 
 /** Upper bound for `concurrency`: VIES rate-limits aggressively, and so do most proxies. */
@@ -78,6 +85,10 @@ export interface TaxIdValidationResult {
     matchedType?: string;
     /** Human-readable label for the matched type (e.g., "Value Added Tax", "Employer Identification Number") */
     matchedLabel?: string;
+    /** Country-normalized value (present when `normalize: 'auto'` is enabled) */
+    normalizedTaxId?: string;
+    /** Human-display formatted value (present when `normalize: 'auto'` is enabled) */
+    formattedTaxId?: string;
 }
 
 /**
@@ -186,7 +197,9 @@ async function validateTaxId(
     }
     // User input is routinely lower-case, padded, or pasted with a trailing newline.
     // Normalise before the regex; checksum validators are case-insensitive by contract.
-    taxId = taxId.trim().toUpperCase();
+    const useAutoNormalize = opts.normalize === 'auto';
+    taxId = useAutoNormalize ? normalizeTaxId(countryCode, taxId) : taxId.trim().toUpperCase();
+    const formattedTaxId = useAutoNormalize ? formatTaxId(countryCode, taxId) : undefined;
 
     const match = matchTaxId(countryCode, taxId, debug);
     if (!match) return 'Country code not found';
@@ -235,6 +248,10 @@ async function validateTaxId(
         matchedType,
         matchedLabel
     };
+    if (useAutoNormalize) {
+        result.normalizedTaxId = taxId;
+        result.formattedTaxId = formattedTaxId;
+    }
     if (online.details) result.onlineDetails = online.details;
     if (online.reason) result.onlineReason = online.reason;
     return result;
@@ -375,5 +392,5 @@ function getTaxIdInfo(countryCode: string): TaxIdTypeInfo[] | string {
     }));
 }
 
-export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, checkOnline };
+export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, normalizeTaxId, formatTaxId, checkOnline };
 export default validateTaxId;
