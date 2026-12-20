@@ -515,21 +515,52 @@ export function createMemoryOnlineCache(options: { maxEntries?: number } = {}): 
     };
 }
 
-/** Canonical cache/dedupe key scoped by provider or proxy endpoint. */
+/**
+ * Synchronously hashes sensitive cache-key discriminators (auth headers, ABR GUID)
+ * into a 128-bit hex digest so secrets are never stored verbatim in cache keys
+ * while keeping `dedupe: true` free of extra async microtask hops.
+ */
+function digestScope(raw: string): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    let h3 = 0x85ebca6b;
+    let h4 = 0xc2b2ae35;
+    for (let i = 0; i < raw.length; i++) {
+        const ch = raw.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 0x01000193);
+        h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
+        h3 = Math.imul(h3 ^ (ch * 31), 0xc2b2ae35);
+        h4 = Math.imul(h4 ^ (ch ^ (i << 3)), 0x27d4eb2f);
+    }
+    return [h1, h2, h3, h4].map((h) => (h >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+/** Canonical cache/dedupe key scoped by provider/endpoint and hashed credentials. */
 function onlineCacheKey(
     code: string,
     taxId: string,
     provider: 'vies' | 'abr' | null,
-    endpoint?: string
+    options: OnlineCheckOptions
 ): string {
+    const { endpoint, endpointHeaders, abrGuid } = options;
     if (endpoint) {
-        return `proxy:${endpoint}:${code}:${taxId.trim().toUpperCase().replace(/[\s./-]/g, '')}`;
+        const headerScope = endpointHeaders && Object.keys(endpointHeaders).length > 0
+            ? `:${digestScope(JSON.stringify(
+                Object.entries(endpointHeaders)
+                    .map(([k, v]) => [k.toLowerCase(), String(v)] as const)
+                    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+            ))}`
+            : '';
+        return `proxy:${endpoint}${headerScope}:${code}:${taxId.trim().toUpperCase().replace(/[\s./-]/g, '')}`;
     }
     if (provider === 'vies') {
         return `vies:${VIES_COUNTRIES[code] ?? code}:${normalizeForVies(code, taxId)}`;
     }
     if (provider === 'abr') {
-        return `abr:${code}:${taxId.replace(/\D/g, '')}`;
+        const effectiveGuid = abrGuid
+            || (typeof process !== 'undefined' && process.env ? process.env.ABR_GUID : undefined);
+        const guidScope = effectiveGuid ? `:${digestScope(effectiveGuid)}` : '';
+        return `abr${guidScope}:${code}:${taxId.replace(/\D/g, '')}`;
     }
     return `${code}:${taxId.trim().toUpperCase().replace(/[\s./-]/g, '')}`;
 }
@@ -611,7 +642,7 @@ export async function checkOnline(
         return executeOnlineLookup(code, taxId, provider, options);
     }
 
-    const key = onlineCacheKey(code, taxId, provider, options.endpoint);
+    const key = onlineCacheKey(code, taxId, provider, options);
     if (useCache && options.cache) {
         try {
             const cached = await options.cache.get(key);

@@ -156,4 +156,44 @@ describe('online in-flight deduplication and TTL cache (#166)', () => {
         expect(r3.status).toBe('valid');
         expect(mockFetch).toHaveBeenCalledTimes(2);
     });
+
+    test('cache keys isolate different endpointHeaders and abrGuid without storing secrets verbatim', async () => {
+        const keys: string[] = [];
+        const backing = new Map<string, OnlineCheckResult>();
+        const cache: OnlineCache = {
+            get(k) { keys.push(k); return backing.get(k); },
+            set(k, v) { backing.set(k, v); },
+        };
+        const proxyFetch = jest.fn(async () => jsonReply({ status: 'valid' }));
+        await checkOnline('BE', 'BE0417497106', {
+            endpoint: 'https://proxy.test/check',
+            endpointHeaders: { Authorization: 'Bearer secret-token-A' },
+            fetch: proxyFetch as unknown as typeof fetch,
+            cache,
+        });
+        await checkOnline('BE', 'BE0417497106', {
+            endpoint: 'https://proxy.test/check',
+            endpointHeaders: { Authorization: 'Bearer secret-token-B' },
+            fetch: proxyFetch as unknown as typeof fetch,
+            cache,
+        });
+        expect(proxyFetch).toHaveBeenCalledTimes(2);
+        expect(keys.join('\n')).not.toContain('secret-token-A');
+        expect(keys.join('\n')).not.toContain('secret-token-B');
+
+        const abrFetch = jest.fn(async () => new Response('c({"Abn":"33102417032","AbnStatus":"Active"})'));
+        await checkOnline('AU', '33102417032', {
+            abrGuid: 'guid-alpha',
+            fetch: abrFetch as unknown as typeof fetch,
+            cache,
+        });
+        await checkOnline('AU', '33102417032', {
+            abrGuid: 'guid-beta',
+            fetch: abrFetch as unknown as typeof fetch,
+            cache,
+        });
+        expect(abrFetch).toHaveBeenCalledTimes(2);
+        expect(keys.join('\n')).not.toContain('guid-alpha');
+        expect(keys.join('\n')).not.toContain('guid-beta');
+    });
 });
