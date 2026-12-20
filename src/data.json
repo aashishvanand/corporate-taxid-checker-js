@@ -674,7 +674,7 @@
                 "label": "Egyptian Tax Identification Number",
                 "type": "eg_tn",
                 "regex": "^\\d{3}-?\\d{3}-?\\d{3}$",
-                "checksum": true
+                "checksum": false
             }
         ]
     },
@@ -812,7 +812,7 @@
             {
                 "label": "Ghana TIN",
                 "type": "gh_tin",
-                "regex": "^[PC][0-9]{10}$",
+                "regex": "^[PCGQV]00[A-Z0-9]{7}[0-9X]$",
                 "checksum": true
             }
         ]
@@ -1265,7 +1265,7 @@
                 "label": "Moroccan company establishment identification number",
                 "type": "ma_ice9",
                 "regex": "^\\d{9}$",
-                "checksum": true
+                "checksum": false
             },
             {
                 "label": "Morocco VAT Number",
