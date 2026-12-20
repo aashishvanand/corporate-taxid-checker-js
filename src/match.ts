@@ -6,7 +6,7 @@
  * country has a registry (an IT Codice Fiscale must never reach VIES as a VAT number).
  */
 import rawData from './data.json';
-import { getOnlineProvider } from './online';
+import { getOnlineProvider } from './providers-meta';
 import { validators } from './validators';
 import type { ValidatorModule } from './validators';
 

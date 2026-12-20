@@ -69,7 +69,14 @@ export function isCountrySupported(countryCode: string): boolean {
     return countryMap.has(code) || code in territoryAliases;
 }
 
-export function getTaxIdInfo(countryCode: string) {
+export interface OfflineTaxIdTypeInfo {
+    label: string;
+    type: string;
+    hasChecksum: boolean;
+    hasOnlineCheck: boolean;
+}
+
+export function getTaxIdInfo(countryCode: string): OfflineTaxIdTypeInfo[] | string {
     const normalized = normalizeCountryCode(countryCode);
     if (!normalized) return 'Country code not found';
     const code = resolveCountry(normalized);
