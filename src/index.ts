@@ -353,6 +353,7 @@ async function validateTaxIds<T extends BulkValidationItem = BulkValidationItem>
 /**
  * Streams bulk validation results as each item completes, bounding in-flight work
  * by `options.concurrency` (default 5, capped at 50) for large iterables.
+ * Aborts in-flight lookups and closes the source iterator on early exit or abort.
  */
 async function* validateTaxIdsStream<T extends BulkValidationItem = BulkValidationItem>(
     items: Iterable<T> | AsyncIterable<T>,
@@ -366,31 +367,111 @@ async function* validateTaxIdsStream<T extends BulkValidationItem = BulkValidati
     const maxItems = opts.maxItems;
     const hasMax = typeof maxItems === 'number' && Number.isFinite(maxItems) && maxItems >= 0;
 
-    let seen = 0;
-    type Tagged = Promise<{ p: Tagged; value: BulkValidationResult<T> }>;
-    const inFlight = new Set<Tagged>();
+    if (!items) return;
+    const iterator: Iterator<T> | AsyncIterator<T> = Symbol.asyncIterator in items
+        ? (items as AsyncIterable<T>)[Symbol.asyncIterator]()
+        : (items as Iterable<T>)[Symbol.iterator]();
 
-    const enqueue = (item: T): void => {
-        const tagged: Tagged = runBulkItem(item, opts).then((value) => ({ p: tagged, value }));
-        inFlight.add(tagged);
+    let seen = 0;
+    let activeCount = 0;
+    let inputExhausted = false;
+    let pulling = false;
+    let generatorError: unknown = null;
+    let hasError = false;
+    const resultsQueue: BulkValidationResult<T>[] = [];
+    let notify: (() => void) | null = null;
+    const wake = () => {
+        if (notify) {
+            const fn = notify;
+            notify = null;
+            fn();
+        }
     };
 
-    for await (const item of items) {
-        seen++;
-        if (hasMax && seen > maxItems) {
-            throw new RangeError(`validateTaxIdsStream: exceeded maxItems (${maxItems})`);
-        }
-        enqueue(item);
-        if (inFlight.size >= limit) {
-            const done = await Promise.race(inFlight);
-            inFlight.delete(done.p);
-            yield done.value;
-        }
+    const controller = new AbortController();
+    const onAbort = () => {
+        controller.abort();
+        wake();
+    };
+    if (opts.signal) {
+        if (opts.signal.aborted) controller.abort();
+        else opts.signal.addEventListener('abort', onAbort, { once: true });
     }
-    while (inFlight.size > 0) {
-        const done = await Promise.race(inFlight);
-        inFlight.delete(done.p);
-        yield done.value;
+    const streamOpts: ValidateOptions = { ...opts, signal: controller.signal };
+
+    const pull = async () => {
+        if (pulling || inputExhausted || controller.signal.aborted) return;
+        pulling = true;
+        try {
+            while (!inputExhausted && activeCount < limit && !controller.signal.aborted) {
+                const step = await iterator.next();
+                if (step.done) {
+                    inputExhausted = true;
+                    break;
+                }
+                seen++;
+                if (hasMax && seen > maxItems) {
+                    generatorError = new RangeError(`validateTaxIdsStream: exceeded maxItems (${maxItems})`);
+                    hasError = true;
+                    inputExhausted = true;
+                    break;
+                }
+                activeCount++;
+                runBulkItem(step.value, streamOpts).then((result) => {
+                    activeCount--;
+                    if (!controller.signal.aborted) {
+                        resultsQueue.push(result);
+                    }
+                    wake();
+                    void pull();
+                }).catch((err) => {
+                    activeCount--;
+                    if (!hasError) {
+                        generatorError = err;
+                        hasError = true;
+                    }
+                    wake();
+                });
+            }
+        } catch (err) {
+            if (!hasError) {
+                generatorError = err;
+                hasError = true;
+            }
+            inputExhausted = true;
+        } finally {
+            pulling = false;
+            wake();
+        }
+    };
+
+    void pull();
+
+    try {
+        while (resultsQueue.length > 0 || activeCount > 0 || pulling || !inputExhausted) {
+            if (hasError) throw generatorError;
+            if (controller.signal.aborted) break;
+            if (resultsQueue.length > 0) {
+                yield resultsQueue.shift()!;
+                void pull();
+            } else {
+                await new Promise<void>((resolve) => { notify = resolve; });
+            }
+        }
+    } finally {
+        inputExhausted = true;
+        controller.abort();
+        if (opts.signal) opts.signal.removeEventListener('abort', onAbort);
+        if (typeof iterator.return === 'function') {
+            try {
+                const returned = iterator.return();
+                if (returned && typeof (returned as Promise<unknown>).catch === 'function') {
+                    (returned as Promise<unknown>).catch(() => undefined);
+                }
+            } catch {
+                // Ignore source iterator cleanup errors.
+            }
+        }
     }
 }
 
