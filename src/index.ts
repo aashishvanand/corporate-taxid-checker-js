@@ -1,13 +1,13 @@
 import { sanitize, maskTaxId } from './utils';
 import { normalizeTaxId, formatTaxId, formatNormalizedTaxId } from './format';
-import { checkOnline, getOnlineProvider } from './online';
+import { checkOnline, createMemoryOnlineCache, getOnlineProvider } from './online';
 import {
     countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
 } from './match';
 import type { EntityKind } from './match';
-import type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus } from './online';
+import type { OnlineCache, OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus } from './online';
 
-export type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus, EntityKind };
+export type { OnlineCache, OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus, EntityKind };
 
 /**
  * Options for {@link validateTaxId} / {@link validateTaxIds}.
@@ -670,5 +670,6 @@ export {
     normalizeTaxId,
     formatTaxId,
     checkOnline,
+    createMemoryOnlineCache,
 };
 export default validateTaxId;
