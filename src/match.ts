@@ -6,9 +6,11 @@
  * country has a registry (an IT Codice Fiscale must never reach VIES as a VAT number).
  */
 import rawData from './data.json';
-import { getOnlineProvider } from './online';
+import { getOnlineProvider } from './providers-meta';
 import { validators } from './validators';
 import type { ValidatorModule } from './validators';
+
+export type EntityKind = 'individual' | 'business' | 'both' | 'unknown';
 
 export interface CountryEntry {
     label: string;
@@ -21,6 +23,11 @@ export interface CountryEntry {
      * Northern Ireland VAT numbers, which VIES checks although the data lives under GB.
      */
     onlineCountry?: string;
+    example?: string;
+    displayFormat?: string;
+    entityKind?: EntityKind;
+    source?: string;
+    notes?: string;
 }
 
 export interface CountryData {
