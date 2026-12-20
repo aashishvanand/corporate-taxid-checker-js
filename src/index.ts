@@ -1,5 +1,5 @@
 import { sanitize, maskTaxId } from './utils';
-import { normalizeTaxId, formatTaxId } from './format';
+import { normalizeTaxId, formatTaxId, formatNormalizedTaxId } from './format';
 import { checkOnline } from './online';
 import {
     countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
@@ -199,7 +199,7 @@ async function validateTaxId(
     // Normalise before the regex; checksum validators are case-insensitive by contract.
     const useAutoNormalize = opts.normalize === 'auto';
     taxId = useAutoNormalize ? normalizeTaxId(countryCode, taxId) : taxId.trim().toUpperCase();
-    const formattedTaxId = useAutoNormalize ? formatTaxId(countryCode, taxId) : undefined;
+    const formattedTaxId = useAutoNormalize ? formatNormalizedTaxId(countryCode, taxId) : undefined;
 
     const match = matchTaxId(countryCode, taxId, debug);
     if (!match) return 'Country code not found';

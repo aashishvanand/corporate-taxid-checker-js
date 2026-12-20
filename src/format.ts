@@ -127,11 +127,10 @@ export function normalizeTaxId(countryCode: string, taxId: string): string {
 }
 
 /**
- * Formats a tax ID for human display according to country conventions.
+ * Formats an already-normalized tax ID for human display according to country conventions.
  * Returns the normalized string when no distinct display grouping applies.
  */
-export function formatTaxId(countryCode: string, taxId: string): string {
-    const normalized = normalizeTaxId(countryCode, taxId);
+export function formatNormalizedTaxId(countryCode: string, normalized: string): string {
     const rawCode = normalizeCountryCode(countryCode);
     if (!rawCode || !normalized) return normalized;
     const code = resolveCountry(rawCode);
@@ -140,4 +139,12 @@ export function formatTaxId(countryCode: string, taxId: string): string {
         return groupDigits(normalized, /^(\d{2})(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3 $4');
     }
     return normalized;
+}
+
+/**
+ * Formats a tax ID for human display according to country conventions.
+ * Returns the normalized string when no distinct display grouping applies.
+ */
+export function formatTaxId(countryCode: string, taxId: string): string {
+    return formatNormalizedTaxId(countryCode, normalizeTaxId(countryCode, taxId));
 }
