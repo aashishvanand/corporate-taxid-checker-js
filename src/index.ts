@@ -2,6 +2,7 @@ import { sanitize, maskTaxId } from './utils';
 import { normalizeTaxId, formatTaxId, formatNormalizedTaxId } from './format';
 import {
     checkOnline,
+    createMemoryOnlineCache,
     getOnlineProvider,
     createOnlineProviderRegistry,
     createProxyProvider,
@@ -14,6 +15,7 @@ import {
 } from './match';
 import type { EntityKind } from './match';
 import type {
+    OnlineCache,
     OnlineCheckOptions,
     OnlineCheckResult,
     OnlineDetails,
@@ -23,6 +25,7 @@ import type {
 } from './online';
 
 export type {
+    OnlineCache,
     OnlineCheckOptions,
     OnlineCheckResult,
     OnlineDetails,
@@ -701,6 +704,7 @@ export {
     normalizeTaxId,
     formatTaxId,
     checkOnline,
+    createMemoryOnlineCache,
     createOnlineProviderRegistry,
     createProxyProvider,
     defaultProviderRegistry,

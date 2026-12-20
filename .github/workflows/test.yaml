@@ -31,6 +31,8 @@ jobs:
       run: node scripts/generate-validators-index.js --check
     - run: npm run lint
     - run: npm run build
+    - name: Smoke-test packed artifacts
+      run: node scripts/smoke-test-pack.js
     - run: npm run test:coverage
     - name: Worker dry-run build
       run: cd worker && npm ci && npm run check
