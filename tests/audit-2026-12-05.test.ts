@@ -44,6 +44,11 @@ describe('worker privacy gate', () => {
         ['SE', '811218-9876'],      // valid personnummer (personal)
         ['DE', '9198081508152'],    // valid Steuernummer (ELSTER spec example)
         ['DE', '198/815/08152'],    // same, as printed on a tax notice
+        ['FR', '07 01 987 765 486'], // valid French NIF (numéro fiscal)
+        ['BG', '175074752'],        // valid BG UIC (bare 9-digit EIK, not BG-prefixed VAT)
+        ['RO', '1900101123457'],    // valid Romanian CNP (13-digit personal TIN)
+        ['SI', '15012557'],         // valid Slovenian tax number (bare 8-digit, not SI-prefixed VAT)
+        ['AU', '123456782000'],     // valid against au_tfn (12-digit ATO reference entry)
     ])('a valid non-VAT ID (%s %s) is not_supported and never sent upstream', async (countryCode, taxId) => {
         const res = await handle(post({ countryCode, taxId }), env);
         expect(await res.json()).toEqual({ status: 'not_supported' });

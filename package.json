@@ -9,10 +9,22 @@
   "exports": {
     ".": {
       "types": "./types/index.d.ts",
-      "browser": "./dist/corporate-taxid-checker.js",
+      "browser": "./dist/corporate-taxid-checker.mjs",
       "import": "./esm/index.mjs",
       "require": "./lib/index.js",
       "default": "./lib/index.js"
+    },
+    "./offline": {
+      "types": "./types/offline.d.ts",
+      "import": "./esm/offline.mjs",
+      "require": "./lib/offline.js",
+      "default": "./lib/offline.js"
+    },
+    "./online": {
+      "types": "./types/online.d.ts",
+      "import": "./esm/online.mjs",
+      "require": "./lib/online.js",
+      "default": "./lib/online.js"
     },
     "./tools": {
       "types": "./types/tools.d.ts",
@@ -65,11 +77,13 @@
     "generate:validators": "node scripts/generate-validators-index.js",
     "build:lib": "webpack --config webpack.node.cjs",
     "build:dist": "webpack --config webpack.browser.cjs",
+    "build:dist:esm": "webpack --config webpack.browser.esm.cjs",
     "build:esm": "webpack --config webpack.esm.cjs",
+    "build:entries": "webpack --config webpack.entries.cjs",
     "build:tools": "webpack --config webpack.tools.cjs",
     "build:tools:esm": "webpack --config webpack.tools.esm.cjs",
     "build:types": "tsc --emitDeclarationOnly && node scripts/cleanTypes.js",
-    "build": "npm run build:lib && npm run build:dist && npm run build:esm && npm run build:tools && npm run build:tools:esm && npm run build:types",
+    "build": "npm run build:lib && npm run build:dist && npm run build:dist:esm && npm run build:esm && npm run build:entries && npm run build:tools && npm run build:tools:esm && npm run build:types",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.check.json"
   },
   "repository": {

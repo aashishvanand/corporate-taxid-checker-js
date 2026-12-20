@@ -1,12 +1,13 @@
 import { sanitize, maskTaxId } from './utils';
 import { normalizeTaxId, formatTaxId, formatNormalizedTaxId } from './format';
-import { checkOnline } from './online';
+import { checkOnline, getOnlineProvider } from './online';
 import {
     countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
 } from './match';
+import type { EntityKind } from './match';
 import type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus } from './online';
 
-export type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus };
+export type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus, EntityKind };
 
 /**
  * Options for {@link validateTaxId} / {@link validateTaxIds}.
@@ -137,6 +138,34 @@ export interface TaxIdTypeInfo {
     /** Whether a checksum algorithm is available for this type */
     hasChecksum: boolean;
     /** Whether an online verification endpoint is available for this type */
+    hasOnlineCheck: boolean;
+    /** Regular expression pattern string used to match this tax ID type */
+    pattern: string;
+    /** Online registry provider handling this entry (`"vies"`, `"abr"`), or `null` */
+    onlineProvider: 'vies' | 'abr' | null;
+    /** Optional representative example value */
+    example?: string;
+    /** Optional human-readable display format template */
+    displayFormat?: string;
+    /** Kind of entity the identifier applies to */
+    entityKind?: EntityKind;
+    /** Authoritative specification or registry source */
+    source?: string;
+    /** Additional caveats or notes for callers */
+    notes?: string;
+}
+
+/** Entry returned by {@link getSupportedCountriesDetailed}. */
+export interface CountryDescriptor {
+    /** ISO 3166-1 alpha-2 country/territory code or registry alias (e.g. `"DE"`, `"GF"`, `"EL"`, `"XI"`) */
+    code: string;
+    /** Country name of the canonical rule set */
+    name: string;
+    /** True for territory/registry aliases (e.g. `"GF"`, `"EL"`, `"XI"`) */
+    isAlias: boolean;
+    /** Canonical country code whose rules are applied */
+    canonicalCode: string;
+    /** True if any entry under the canonical country (or alias target) has an online provider */
     hasOnlineCheck: boolean;
 }
 
@@ -327,19 +356,48 @@ async function validateTaxIds(
 }
 
 /**
- * Returns all supported ISO 3166-1 alpha-2 country codes, sorted alphabetically.
- *
- * @returns Sorted array of country codes (e.g., ["AT", "BE", "DE", ...]).
- *
- * @example
- * ```typescript
- * const countries = getSupportedCountries();
- * console.log(countries.length); // 76+
- * console.log(countries.includes('US')); // true
- * ```
+ * Returns supported ISO 3166-1 alpha-2 country codes, sorted alphabetically.
+ * Pass `{ includeAliases: true }` to also include territory and VIES prefix aliases
+ * (e.g. `"GF"`, `"EL"`, `"XI"`).
  */
-function getSupportedCountries(): string[] {
-    return Array.from(countryMap.keys()).sort();
+function getSupportedCountries(options?: { includeAliases?: boolean }): string[] {
+    const codes = new Set<string>(countryMap.keys());
+    if (options?.includeAliases) {
+        for (const alias of Object.keys(territoryAliases)) codes.add(alias);
+    }
+    return Array.from(codes).sort();
+}
+
+/** Returns a shallow copy of the territory and registry alias map (e.g. `{ GF: 'FR', EL: 'GR', XI: 'GB' }`). */
+function getTerritoryAliases(): Record<string, string> {
+    return { ...territoryAliases };
+}
+
+/** Returns sorted descriptors for all supported countries and aliases. */
+function getSupportedCountriesDetailed(): CountryDescriptor[] {
+    const items: CountryDescriptor[] = [];
+    for (const [code, entry] of countryMap.entries()) {
+        items.push({
+            code,
+            name: entry.Country,
+            isAlias: false,
+            canonicalCode: code,
+            hasOnlineCheck: entry.data.some((e) => entryOnlineCountry(code, e) !== null),
+        });
+    }
+    for (const [alias, target] of Object.entries(territoryAliases)) {
+        if (countryMap.has(alias)) continue;
+        const entry = countryMap.get(target);
+        if (!entry) continue;
+        items.push({
+            code: alias,
+            name: entry.Country,
+            isAlias: true,
+            canonicalCode: target,
+            hasOnlineCheck: entry.data.some((e) => entryOnlineCountry(target, e) !== null),
+        });
+    }
+    return items.sort((a, b) => a.code.localeCompare(b.code));
 }
 
 /**
@@ -384,13 +442,37 @@ function getTaxIdInfo(countryCode: string): TaxIdTypeInfo[] | string {
     if (!countryData) {
         return 'Country code not found';
     }
-    return countryData.data.map((entry) => ({
-        label: entry.label,
-        type: entry.type,
-        hasChecksum: entry.checksum,
-        hasOnlineCheck: entryOnlineCountry(code, entry) !== null
-    }));
+    return countryData.data.map((entry) => {
+        const onlineCountry = entryOnlineCountry(code, entry);
+        const info: TaxIdTypeInfo = {
+            label: entry.label,
+            type: entry.type,
+            hasChecksum: entry.checksum,
+            hasOnlineCheck: onlineCountry !== null,
+            pattern: entry.regex,
+            onlineProvider: onlineCountry ? getOnlineProvider(onlineCountry) : null,
+        };
+        if (entry.example !== undefined) info.example = entry.example;
+        if (entry.displayFormat !== undefined) info.displayFormat = entry.displayFormat;
+        if (entry.entityKind !== undefined) info.entityKind = entry.entityKind;
+        if (entry.source !== undefined) info.source = entry.source;
+        if (entry.notes !== undefined) info.notes = entry.notes;
+        return info;
+    });
 }
 
-export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, normalizeTaxId, formatTaxId, checkOnline };
+export {
+    validateTaxId,
+    validateTaxIds,
+    getSupportedCountries,
+    getTerritoryAliases,
+    getSupportedCountriesDetailed,
+    isCountrySupported,
+    getTaxIdInfo,
+    sanitize,
+    maskTaxId,
+    normalizeTaxId,
+    formatTaxId,
+    checkOnline,
+};
 export default validateTaxId;
