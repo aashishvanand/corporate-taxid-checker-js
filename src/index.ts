@@ -1,4 +1,5 @@
 import { sanitize, maskTaxId } from './utils';
+import { normalizeTaxId, formatTaxId, formatNormalizedTaxId } from './format';
 import { checkOnline, getOnlineProvider } from './online';
 import {
     countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
@@ -29,6 +30,12 @@ export interface ValidateOptions extends OnlineCheckOptions {
      * before any validation or registry call. Default: no limit.
      */
     maxItems?: number;
+    /**
+     * Opt-in country-aware normalization before matching (e.g. `"11222333000181"` →
+     * `"11.222.333/0001-81"` for BR, `"33 102 417 032"` → `"33102417032"` for AU).
+     * Default `'none'` preserves strict matching.
+     */
+    normalize?: 'none' | 'auto';
 }
 
 /** Upper bound for `concurrency`: VIES rate-limits aggressively, and so do most proxies. */
@@ -93,6 +100,10 @@ export interface TaxIdValidationResult {
     validationLevel: ValidationLevel;
     /** Structured offline error code when validation fails locally */
     errorCode?: ValidationErrorCode;
+    /** Country-normalized value (present when `normalize: 'auto'` is enabled) */
+    normalizedTaxId?: string;
+    /** Human-display formatted value (present when `normalize: 'auto'` is enabled) */
+    formattedTaxId?: string;
 }
 
 /**
@@ -113,13 +124,31 @@ export interface BulkValidationItem {
     taxId: string;
 }
 
+/** Structured error attached to a bulk item when validation returns a string error. */
+export interface BulkItemError {
+    code: 'COUNTRY_NOT_SUPPORTED' | 'VALIDATION_FAILED';
+    message: string;
+}
+
 /**
  * Result of a single item in a bulk validation batch.
- * Extends {@link BulkValidationItem} with the validation result.
+ * Preserves caller metadata fields (e.g. `invoiceId`) via generic parameter `T`.
  */
-export interface BulkValidationResult extends BulkValidationItem {
+export type BulkValidationResult<T extends BulkValidationItem = BulkValidationItem> = T & {
     /** Validation result, or an error string (e.g., "Country code not found") */
     result: TaxIdValidationResult | string;
+    /** Structured error descriptor when `result` is a string error */
+    error?: BulkItemError;
+};
+
+/** Aggregate counts returned by {@link summarizeBulkResults}. */
+export interface BulkValidationSummary {
+    total: number;
+    valid: number;
+    invalid: number;
+    unavailable: number;
+    unsupported: number;
+    errors: number;
 }
 
 /**
@@ -245,7 +274,9 @@ async function validateTaxId(
     }
     // User input is routinely lower-case, padded, or pasted with a trailing newline.
     // Normalise before the regex; checksum validators are case-insensitive by contract.
-    taxId = taxId.trim().toUpperCase();
+    const useAutoNormalize = opts.normalize === 'auto';
+    taxId = useAutoNormalize ? normalizeTaxId(countryCode, taxId) : taxId.trim().toUpperCase();
+    const formattedTaxId = useAutoNormalize ? formatNormalizedTaxId(countryCode, taxId) : undefined;
 
     const match = matchTaxId(countryCode, taxId, debug);
     if (!match) return 'Country code not found';
@@ -304,9 +335,51 @@ async function validateTaxId(
     };
     if (!regexValid) result.errorCode = 'FORMAT_MISMATCH';
     else if (checkSumCheckPresent && !checkSumValid) result.errorCode = 'CHECKSUM_MISMATCH';
+    if (useAutoNormalize) {
+        result.normalizedTaxId = taxId;
+        result.formattedTaxId = formattedTaxId;
+    }
     if (online.details) result.onlineDetails = online.details;
     if (online.reason) result.onlineReason = online.reason;
     return result;
+}
+
+async function runBulkItem<T extends BulkValidationItem>(
+    item: T,
+    opts: ValidateOptions
+): Promise<BulkValidationResult<T>> {
+    // A malformed item (or throwing getter) must not reject the whole batch.
+    let countryCode = '';
+    let taxId = '';
+    let result: TaxIdValidationResult | string;
+    const extras: Record<string, unknown> = {};
+    if (item && typeof item === 'object') {
+        for (const key of Object.keys(item)) {
+            if (key === 'countryCode' || key === 'taxId' || key === 'result' || key === 'error') continue;
+            try {
+                extras[key] = (item as Record<string, unknown>)[key];
+            } catch {
+                // Skip unreadable metadata property.
+            }
+        }
+    }
+    try {
+        countryCode = item && typeof item.countryCode === 'string' ? item.countryCode : '';
+        taxId = item && typeof item.taxId === 'string' ? item.taxId : '';
+        result = await validateTaxId(countryCode, taxId, opts);
+    } catch {
+        // One unexpected failure (a throwing custom fetch, a validator bug) costs only this
+        // item: the rest of the batch still gets its results.
+        result = 'Validation failed';
+    }
+    const out = { ...extras, countryCode, taxId, result } as BulkValidationResult<T>;
+    if (typeof result === 'string') {
+        out.error = {
+            code: result === 'Country code not found' ? 'COUNTRY_NOT_SUPPORTED' : 'VALIDATION_FAILED',
+            message: result,
+        };
+    }
+    return out;
 }
 
 /**
@@ -329,9 +402,9 @@ async function validateTaxIdSafe(
 }
 
 /**
- * Validates multiple tax IDs in parallel.
+ * Validates multiple tax IDs in parallel, preserving caller metadata fields on each item.
  *
- * @param items - Array of country code / tax ID pairs to validate.
+ * @param items - Array of country code / tax ID pairs (optionally carrying caller metadata).
  * @param options - `true` or a {@link ValidateOptions} object to also perform online
  *   verification. Registry lookups are limited to `concurrency` (default 5) at a time,
  *   since VIES rate-limits aggressively.
@@ -341,17 +414,17 @@ async function validateTaxIdSafe(
  * @example
  * ```typescript
  * const results = await validateTaxIds([
- *     { countryCode: 'DE', taxId: '123456789' },
- *     { countryCode: 'AT', taxId: 'ATU62123456' },
+ *     { invoiceId: 'inv-1', countryCode: 'DE', taxId: 'DE136695976' },
+ *     { invoiceId: 'inv-2', countryCode: 'AT', taxId: 'ATU12345675' },
  * ]);
- * results.forEach(r => console.log(r.countryCode, r.result));
+ * results.forEach(r => console.log(r.invoiceId, r.result));
  * ```
  */
-async function validateTaxIds(
-    items: BulkValidationItem[],
+async function validateTaxIds<T extends BulkValidationItem = BulkValidationItem>(
+    items: T[],
     options: boolean | ValidateOptions = false,
     debug: boolean = false
-): Promise<BulkValidationResult[]> {
+): Promise<BulkValidationResult<T>[]> {
     const opts = resolveOptions(options, debug);
     if (!Array.isArray(items)) return [];
     // Reject an oversized batch from its length alone, before copying it.
@@ -362,26 +435,11 @@ async function validateTaxIds(
     // A fixed snapshot: a custom fetch that appends to the caller's array during a
     // lookup cannot add work past the maxItems check.
     items = items.slice();
-    const run = async (item: BulkValidationItem): Promise<BulkValidationResult> => {
-        // A malformed item must not reject the whole batch.
-        let countryCode = '';
-        let taxId = '';
-        let result: TaxIdValidationResult | string;
-        try {
-            countryCode = item && typeof item.countryCode === 'string' ? item.countryCode : '';
-            taxId = item && typeof item.taxId === 'string' ? item.taxId : '';
-            result = await validateTaxId(countryCode, taxId, opts);
-        } catch {
-            // One unexpected failure (a throwing custom fetch, a validator bug) costs only this
-            // item: the rest of the batch still gets its results.
-            result = 'Validation failed';
-        }
-        return { countryCode, taxId, result };
-    };
+    const run = (item: T) => runBulkItem(item, opts);
 
     if (!opts.online) return Promise.all(items.map(run));
 
-    const results: BulkValidationResult[] = [];
+    const results: BulkValidationResult<T>[] = [];
     let next = 0;
     const worker = async () => {
         while (next < items.length) {
@@ -395,6 +453,159 @@ async function validateTaxIds(
     const n = Math.max(1, Math.min(limit, items.length));
     await Promise.all(Array.from({ length: n }, worker));
     return results;
+}
+
+/**
+ * Streams bulk validation results as each item completes, bounding in-flight work
+ * by `options.concurrency` (default 5, capped at 50) for large iterables.
+ * Aborts in-flight lookups and closes the source iterator on early exit or abort.
+ */
+async function* validateTaxIdsStream<T extends BulkValidationItem = BulkValidationItem>(
+    items: Iterable<T> | AsyncIterable<T>,
+    options: boolean | ValidateOptions = false,
+    debug: boolean = false
+): AsyncGenerator<BulkValidationResult<T>, void, undefined> {
+    const opts = resolveOptions(options, debug);
+    const requested = opts.concurrency;
+    const limit = typeof requested === 'number' && Number.isInteger(requested) && requested > 0
+        ? Math.min(requested, MAX_CONCURRENCY) : 5;
+    const maxItems = opts.maxItems;
+    const hasMax = typeof maxItems === 'number' && Number.isFinite(maxItems) && maxItems >= 0;
+
+    if (!items) return;
+    const iterator: Iterator<T> | AsyncIterator<T> = Symbol.asyncIterator in items
+        ? (items as AsyncIterable<T>)[Symbol.asyncIterator]()
+        : (items as Iterable<T>)[Symbol.iterator]();
+
+    let seen = 0;
+    let activeCount = 0;
+    let inputExhausted = false;
+    let pulling = false;
+    let generatorError: unknown = null;
+    let hasError = false;
+    const resultsQueue: BulkValidationResult<T>[] = [];
+    let notify: (() => void) | null = null;
+    const wake = () => {
+        if (notify) {
+            const fn = notify;
+            notify = null;
+            fn();
+        }
+    };
+
+    const controller = new AbortController();
+    const onAbort = () => {
+        controller.abort();
+        wake();
+    };
+    if (opts.signal) {
+        if (opts.signal.aborted) controller.abort();
+        else opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const streamOpts: ValidateOptions = { ...opts, signal: controller.signal };
+
+    const pull = async () => {
+        if (pulling || inputExhausted || controller.signal.aborted) return;
+        pulling = true;
+        try {
+            while (!inputExhausted && activeCount < limit && !controller.signal.aborted) {
+                const step = await iterator.next();
+                if (step.done) {
+                    inputExhausted = true;
+                    break;
+                }
+                seen++;
+                if (hasMax && seen > maxItems) {
+                    generatorError = new RangeError(`validateTaxIdsStream: exceeded maxItems (${maxItems})`);
+                    hasError = true;
+                    inputExhausted = true;
+                    break;
+                }
+                activeCount++;
+                runBulkItem(step.value, streamOpts).then((result) => {
+                    activeCount--;
+                    if (!controller.signal.aborted) {
+                        resultsQueue.push(result);
+                    }
+                    wake();
+                    void pull();
+                }).catch((err) => {
+                    activeCount--;
+                    if (!hasError) {
+                        generatorError = err;
+                        hasError = true;
+                    }
+                    wake();
+                });
+            }
+        } catch (err) {
+            if (!hasError) {
+                generatorError = err;
+                hasError = true;
+            }
+            inputExhausted = true;
+        } finally {
+            pulling = false;
+            wake();
+        }
+    };
+
+    void pull();
+
+    try {
+        while (resultsQueue.length > 0 || activeCount > 0 || pulling || !inputExhausted) {
+            if (hasError) throw generatorError;
+            if (controller.signal.aborted) break;
+            if (resultsQueue.length > 0) {
+                yield resultsQueue.shift()!;
+                void pull();
+            } else {
+                await new Promise<void>((resolve) => { notify = resolve; });
+            }
+        }
+    } finally {
+        inputExhausted = true;
+        controller.abort();
+        if (opts.signal) opts.signal.removeEventListener('abort', onAbort);
+        if (typeof iterator.return === 'function') {
+            try {
+                const returned = iterator.return();
+                if (returned && typeof (returned as Promise<unknown>).catch === 'function') {
+                    (returned as Promise<unknown>).catch(() => undefined);
+                }
+            } catch {
+                // Ignore source iterator cleanup errors.
+            }
+        }
+    }
+}
+
+/** Summarizes counts across a bulk validation result array. */
+function summarizeBulkResults<T extends BulkValidationItem = BulkValidationItem>(
+    results: readonly BulkValidationResult<T>[]
+): BulkValidationSummary {
+    const summary: BulkValidationSummary = {
+        total: results.length,
+        valid: 0,
+        invalid: 0,
+        unavailable: 0,
+        unsupported: 0,
+        errors: 0,
+    };
+    for (const item of results) {
+        if (typeof item.result === 'string') {
+            if (item.error?.code === 'COUNTRY_NOT_SUPPORTED' || item.result === 'Country code not found') {
+                summary.unsupported++;
+            } else {
+                summary.errors++;
+            }
+            continue;
+        }
+        if (item.result.onlineStatus === 'unavailable') summary.unavailable++;
+        if (item.result.isValid) summary.valid++;
+        else summary.invalid++;
+    }
+    return summary;
 }
 
 /**
@@ -507,6 +718,8 @@ export {
     validateTaxId,
     validateTaxIdSafe,
     validateTaxIds,
+    validateTaxIdsStream,
+    summarizeBulkResults,
     getSupportedCountries,
     getTerritoryAliases,
     getSupportedCountriesDetailed,
@@ -514,6 +727,8 @@ export {
     getTaxIdInfo,
     sanitize,
     maskTaxId,
+    normalizeTaxId,
+    formatTaxId,
     checkOnline,
 };
 export default validateTaxId;
