@@ -1,11 +1,11 @@
 import { sanitize, maskTaxId } from './utils';
-import { checkOnline } from './online';
+import { checkOnline, createMemoryOnlineCache } from './online';
 import {
     countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
 } from './match';
-import type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus } from './online';
+import type { OnlineCache, OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus } from './online';
 
-export type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus };
+export type { OnlineCache, OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus };
 
 /**
  * Options for {@link validateTaxId} / {@link validateTaxIds}.
@@ -375,5 +375,5 @@ function getTaxIdInfo(countryCode: string): TaxIdTypeInfo[] | string {
     }));
 }
 
-export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, checkOnline };
+export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, checkOnline, createMemoryOnlineCache };
 export default validateTaxId;

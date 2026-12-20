@@ -42,6 +42,15 @@ export interface OnlineCheckResult {
     reason?: string;
 }
 
+/**
+ * Pluggable TTL cache for {@link checkOnline}.
+ * Keep caching opt-in because results may contain business or personal data.
+ */
+export interface OnlineCache {
+    get(key: string): OnlineCheckResult | undefined | Promise<OnlineCheckResult | undefined>;
+    set(key: string, value: OnlineCheckResult, ttlMs: number): void | Promise<void>;
+}
+
 /** Options controlling online verification. */
 export interface OnlineCheckOptions {
     /** Per-request timeout in milliseconds. Default 10000. */
@@ -67,6 +76,22 @@ export interface OnlineCheckOptions {
     signal?: AbortSignal;
     /** ABN Lookup GUID for Australian checks. Falls back to the ABR_GUID environment variable. */
     abrGuid?: string;
+    /**
+     * Share one registry request across identical concurrent in-flight lookups.
+     * Opt-in (default `false`); bypassed when `signal` is provided so one caller's abort
+     * cannot cancel another caller's request.
+     */
+    dedupe?: boolean;
+    /**
+     * Pluggable TTL cache for `valid` / `invalid` results. Opt-in (default `undefined`):
+     * nothing is retained in memory unless you provide a cache.
+     */
+    cache?: OnlineCache;
+    /**
+     * TTL in milliseconds for cached results when `cache` is provided.
+     * Defaults to 24 hours for `valid` and 1 hour for `invalid`.
+     */
+    cacheTtlMs?: number;
 }
 
 /** VIES uses EL for Greece and XI for Northern Ireland; everything else matches ISO 3166-1. */
@@ -446,31 +471,86 @@ function retryDelay(attempt: number, retryAfterMs: number | undefined): number {
     return Math.round(backoff * (0.5 + Math.random() * 0.5));
 }
 
-/**
- * Verifies a tax ID against the country's official registry.
- * Never throws: network failures and registry errors resolve to `status: 'unavailable'`.
- *
- * @example
- * ```typescript
- * const r = await checkOnline('BE', 'BE0417497106');
- * // { status: 'valid', provider: 'vies', details: { name: 'NV Anheuser-Busch InBev', ... } }
- * ```
- */
-export async function checkOnline(
-    countryCode: string,
-    taxId: string,
-    options: OnlineCheckOptions = {}
-): Promise<OnlineCheckResult> {
-    if (typeof countryCode !== 'string' || countryCode.length > 8) return { status: 'not_supported' };
-    if (typeof taxId !== 'string' || taxId.length > MAX_ONLINE_TAX_ID_LENGTH || !taxId.trim()) {
-        return { status: 'invalid', reason: 'INVALID_INPUT' };
-    }
-    if (!options || typeof options !== 'object') options = {};
-    const code = countryCode.trim().toUpperCase();
-    if (!/^[A-Z]{2}$/.test(code)) return { status: 'not_supported' };
-    const provider = getOnlineProvider(code);
-    if (!provider && !options.endpoint) return { status: 'not_supported' };
+const DEFAULT_CACHE_TTL_VALID_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_CACHE_TTL_INVALID_MS = 60 * 60 * 1000;
+const DEFAULT_CACHE_MAX_ENTRIES = 1000;
 
+/** Shallow-clones an OnlineCheckResult (including `details`) so callers cannot mutate cached entries. */
+function cloneResult(result: OnlineCheckResult): OnlineCheckResult {
+    return result.details
+        ? { ...result, details: { ...result.details } }
+        : { ...result };
+}
+
+/**
+ * Creates a bounded in-memory TTL cache implementing {@link OnlineCache}.
+ * Opt-in only: pass the returned instance via `options.cache`.
+ */
+export function createMemoryOnlineCache(options: { maxEntries?: number } = {}): OnlineCache {
+    const rawMax = options.maxEntries;
+    const maxEntries = typeof rawMax === 'number' && Number.isInteger(rawMax) && rawMax > 0
+        ? rawMax
+        : DEFAULT_CACHE_MAX_ENTRIES;
+    const store = new Map<string, { value: OnlineCheckResult; expiresAt: number }>();
+
+    return {
+        get(key: string): OnlineCheckResult | undefined {
+            const entry = store.get(key);
+            if (!entry) return undefined;
+            if (Date.now() >= entry.expiresAt) {
+                store.delete(key);
+                return undefined;
+            }
+            return cloneResult(entry.value);
+        },
+        set(key: string, value: OnlineCheckResult, ttlMs: number): void {
+            if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0) return;
+            if (store.has(key)) store.delete(key);
+            else if (store.size >= maxEntries) {
+                const oldestKey = store.keys().next().value;
+                if (oldestKey !== undefined) store.delete(oldestKey);
+            }
+            store.set(key, { value: cloneResult(value), expiresAt: Date.now() + ttlMs });
+        },
+    };
+}
+
+/** Canonical cache/dedupe key scoped by provider or proxy endpoint. */
+function onlineCacheKey(
+    code: string,
+    taxId: string,
+    provider: 'vies' | 'abr' | null,
+    endpoint?: string
+): string {
+    if (endpoint) {
+        return `proxy:${endpoint}:${code}:${taxId.trim().toUpperCase().replace(/[\s./-]/g, '')}`;
+    }
+    if (provider === 'vies') {
+        return `vies:${VIES_COUNTRIES[code] ?? code}:${normalizeForVies(code, taxId)}`;
+    }
+    if (provider === 'abr') {
+        return `abr:${code}:${taxId.replace(/\D/g, '')}`;
+    }
+    return `${code}:${taxId.trim().toUpperCase().replace(/[\s./-]/g, '')}`;
+}
+
+function resolveCacheTtl(status: OnlineStatus, configuredTtlMs: number | undefined): number | null {
+    if (status !== 'valid' && status !== 'invalid') return null;
+    if (typeof configuredTtlMs === 'number' && Number.isFinite(configuredTtlMs) && configuredTtlMs > 0) {
+        return configuredTtlMs;
+    }
+    return status === 'valid' ? DEFAULT_CACHE_TTL_VALID_MS : DEFAULT_CACHE_TTL_INVALID_MS;
+}
+
+/** Active in-flight promises for `dedupe: true` calls; entries are removed as soon as settled. */
+const inFlightLookups = new Map<string, Promise<OnlineCheckResult>>();
+
+async function executeOnlineLookup(
+    code: string,
+    taxId: string,
+    provider: 'vies' | 'abr' | null,
+    options: OnlineCheckOptions
+): Promise<OnlineCheckResult> {
     const retries = resolveRetries(options.retries);
     let last: AttemptResult = { status: 'unavailable', provider: provider || undefined };
     let retryAfterMs: number | undefined;
@@ -498,4 +578,76 @@ export async function checkOnline(
     }
     const { retryAfterMs: _retryAfterMs, ...result } = last;
     return result;
+}
+
+/**
+ * Verifies a tax ID against the country's official registry.
+ * Never throws: network failures and registry errors resolve to `status: 'unavailable'`.
+ *
+ * @example
+ * ```typescript
+ * const r = await checkOnline('BE', 'BE0417497106');
+ * // { status: 'valid', provider: 'vies', details: { name: 'NV Anheuser-Busch InBev', ... } }
+ * ```
+ */
+export async function checkOnline(
+    countryCode: string,
+    taxId: string,
+    options: OnlineCheckOptions = {}
+): Promise<OnlineCheckResult> {
+    if (typeof countryCode !== 'string' || countryCode.length > 8) return { status: 'not_supported' };
+    if (typeof taxId !== 'string' || taxId.length > MAX_ONLINE_TAX_ID_LENGTH || !taxId.trim()) {
+        return { status: 'invalid', reason: 'INVALID_INPUT' };
+    }
+    if (!options || typeof options !== 'object') options = {};
+    const code = countryCode.trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) return { status: 'not_supported' };
+    const provider = getOnlineProvider(code);
+    if (!provider && !options.endpoint) return { status: 'not_supported' };
+
+    const useCache = !!options.cache;
+    const useDedupe = options.dedupe === true && !options.signal;
+    if (!useCache && !useDedupe) {
+        return executeOnlineLookup(code, taxId, provider, options);
+    }
+
+    const key = onlineCacheKey(code, taxId, provider, options.endpoint);
+    if (useCache && options.cache) {
+        try {
+            const cached = await options.cache.get(key);
+            if (cached && typeof cached === 'object' && typeof cached.status === 'string') {
+                return cloneResult(cached);
+            }
+        } catch {
+            // A failing cache must not block or reject the lookup.
+        }
+    }
+
+    if (useDedupe) {
+        const existing = inFlightLookups.get(key);
+        if (existing) {
+            return cloneResult(await existing);
+        }
+    }
+
+    const lookupPromise = executeOnlineLookup(code, taxId, provider, options);
+    if (useDedupe) {
+        inFlightLookups.set(key, lookupPromise);
+        lookupPromise.finally(() => {
+            if (inFlightLookups.get(key) === lookupPromise) inFlightLookups.delete(key);
+        });
+    }
+
+    const result = await lookupPromise;
+    if (useCache && options.cache) {
+        const ttlMs = resolveCacheTtl(result.status, options.cacheTtlMs);
+        if (ttlMs !== null) {
+            try {
+                await options.cache.set(key, cloneResult(result), ttlMs);
+            } catch {
+                // Ignore cache write errors.
+            }
+        }
+    }
+    return cloneResult(result);
 }
