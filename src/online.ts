@@ -42,6 +42,21 @@ export interface OnlineCheckResult {
     reason?: string;
 }
 
+/** Explicit contract implemented by built-in and custom online registries. */
+export interface OnlineProvider {
+    readonly id: string;
+    /** Whether this provider handles the given country (and optional matched entry type). */
+    supports(countryCode: string, matchedType?: string): boolean;
+    /** Executes a single lookup attempt (retries are handled by `checkOnline`). */
+    check(countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult>;
+}
+
+/** Isolated collection of online providers (no global mutable state). */
+export interface OnlineProviderRegistry {
+    readonly providers: readonly OnlineProvider[];
+    resolve(countryCode: string, matchedType?: string): OnlineProvider | null;
+}
+
 /** Options controlling online verification. */
 export interface OnlineCheckOptions {
     /** Per-request timeout in milliseconds. Default 10000. */
@@ -67,6 +82,10 @@ export interface OnlineCheckOptions {
     signal?: AbortSignal;
     /** ABN Lookup GUID for Australian checks. Falls back to the ABR_GUID environment variable. */
     abrGuid?: string;
+    /** Isolated custom provider registry. Defaults to VIES + ABR. */
+    registry?: OnlineProviderRegistry;
+    /** Optional matched entry type passed to a custom registry's `supports()` check. */
+    matchedType?: string;
 }
 
 /** VIES uses EL for Greece and XI for Northern Ireland; everything else matches ISO 3166-1. */
@@ -446,8 +465,91 @@ function retryDelay(attempt: number, retryAfterMs: number | undefined): number {
     return Math.round(backoff * (0.5 + Math.random() * 0.5));
 }
 
+/** Built-in EU VIES provider. */
+export const viesProvider: OnlineProvider = {
+    id: 'vies',
+    supports(countryCode: string): boolean {
+        return typeof countryCode === 'string' && !!VIES_COUNTRIES[countryCode.trim().toUpperCase()];
+    },
+    check(countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult> {
+        return checkVies(countryCode, taxId, options);
+    },
+};
+
+/** Built-in Australian Business Register (ABN Lookup) provider. */
+export const abrProvider: OnlineProvider = {
+    id: 'abr',
+    supports(countryCode: string): boolean {
+        return typeof countryCode === 'string' && countryCode.trim().toUpperCase() === 'AU';
+    },
+    check(_countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult> {
+        return checkAbr(taxId, options);
+    },
+};
+
+/** Creates an isolated provider registry without modifying any global state. */
+export function createOnlineProviderRegistry(
+    providers: readonly OnlineProvider[] = []
+): OnlineProviderRegistry {
+    const list = Object.freeze(providers.slice());
+    return {
+        providers: list,
+        resolve(countryCode: string, matchedType?: string): OnlineProvider | null {
+            if (typeof countryCode !== 'string' || countryCode.length > 8) return null;
+            const code = countryCode.trim().toUpperCase();
+            if (!/^[A-Z]{2}$/.test(code)) return null;
+            for (const provider of list) {
+                if (provider.supports(code, matchedType)) return provider;
+            }
+            return null;
+        },
+    };
+}
+
+/** Safe default registry containing only VIES and ABR. */
+export const defaultProviderRegistry: OnlineProviderRegistry = createOnlineProviderRegistry([
+    viesProvider,
+    abrProvider,
+]);
+
 /**
- * Verifies a tax ID against the country's official registry.
+ * Helper to wrap a proxy endpoint as an {@link OnlineProvider} with explicit
+ * country/type allowlists so personal IDs are never forwarded unintentionally.
+ */
+export function createProxyProvider(config: {
+    id?: string;
+    endpoint: string;
+    headers?: Record<string, string>;
+    supportedCountries?: readonly string[];
+    supportedTypes?: readonly string[];
+}): OnlineProvider {
+    const id = cleanCode(config.id) ?? 'proxy';
+    const allowedCountries = config.supportedCountries
+        ? new Set(config.supportedCountries.map((c) => c.trim().toUpperCase()))
+        : null;
+    const allowedTypes = config.supportedTypes
+        ? new Set(config.supportedTypes)
+        : null;
+    return {
+        id,
+        supports(countryCode: string, matchedType?: string): boolean {
+            const code = countryCode.trim().toUpperCase();
+            if (allowedCountries && !allowedCountries.has(code)) return false;
+            if (allowedTypes && (!matchedType || !allowedTypes.has(matchedType))) return false;
+            return allowedCountries !== null || allowedTypes !== null;
+        },
+        check(countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult> {
+            return checkViaEndpoint(countryCode, taxId, {
+                ...options,
+                endpoint: config.endpoint,
+                endpointHeaders: { ...config.headers, ...options.endpointHeaders },
+            });
+        },
+    };
+}
+
+/**
+ * Verifies a tax ID against the country's official registry (or a custom `options.registry`).
  * Never throws: network failures and registry errors resolve to `status: 'unavailable'`.
  *
  * @example
@@ -468,30 +570,40 @@ export async function checkOnline(
     if (!options || typeof options !== 'object') options = {};
     const code = countryCode.trim().toUpperCase();
     if (!/^[A-Z]{2}$/.test(code)) return { status: 'not_supported' };
-    const provider = getOnlineProvider(code);
-    if (!provider && !options.endpoint) return { status: 'not_supported' };
+
+    const registry = options.registry ?? defaultProviderRegistry;
+    const selectedProvider = options.registry
+        ? registry.resolve(code, options.matchedType)
+        : (options.endpoint ? null : registry.resolve(code, options.matchedType));
+    const providerId = selectedProvider?.id ?? getOnlineProvider(code) ?? undefined;
+    if (!selectedProvider && !options.endpoint) return { status: 'not_supported' };
 
     const retries = resolveRetries(options.retries);
-    let last: AttemptResult = { status: 'unavailable', provider: provider || undefined };
+    let last: AttemptResult = { status: 'unavailable', provider: providerId };
     let retryAfterMs: number | undefined;
 
     for (let attempt = 0; attempt <= retries; attempt++) {
         if (attempt > 0) {
             await sleep(retryDelay(attempt, retryAfterMs), options.signal);
-            if (options.signal?.aborted) return { status: 'unavailable', provider: provider || undefined, reason: 'ABORTED' };
+            if (options.signal?.aborted) return { status: 'unavailable', provider: providerId, reason: 'ABORTED' };
         }
         retryAfterMs = undefined;
         try {
-            if (options.endpoint) last = await checkViaEndpoint(code, taxId, options);
-            else if (provider === 'vies') last = await checkVies(code, taxId, options);
-            else last = await checkAbr(taxId, options);
+            if (selectedProvider) {
+                const raw = await selectedProvider.check(code, taxId, options);
+                last = options.registry
+                    ? { ...sanitizeProxyResponse(raw), provider: cleanCode(raw?.provider) ?? selectedProvider.id }
+                    : raw;
+            } else {
+                last = await checkViaEndpoint(code, taxId, options);
+            }
         } catch (err) {
-            if (options.signal?.aborted) return { status: 'unavailable', provider: provider || undefined, reason: 'ABORTED' };
+            if (options.signal?.aborted) return { status: 'unavailable', provider: providerId, reason: 'ABORTED' };
             const reason = err instanceof TimeoutError ? 'TIMEOUT'
                 : err instanceof ResponseTooLargeError ? 'RESPONSE_TOO_LARGE'
                 : err instanceof RedirectError || (options.endpoint && isRedirectRejection(err)) ? 'PROXY_REDIRECT'
                 : 'NETWORK_ERROR';
-            last = { status: 'unavailable', provider: provider || undefined, reason };
+            last = { status: 'unavailable', provider: providerId, reason };
         }
         retryAfterMs = last.retryAfterMs;
         if (!isTransient(last)) break;

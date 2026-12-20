@@ -1,11 +1,32 @@
 import { sanitize, maskTaxId } from './utils';
-import { checkOnline } from './online';
+import {
+    checkOnline,
+    createOnlineProviderRegistry,
+    createProxyProvider,
+    defaultProviderRegistry,
+    viesProvider,
+    abrProvider,
+} from './online';
 import {
     countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
 } from './match';
-import type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus } from './online';
+import type {
+    OnlineCheckOptions,
+    OnlineCheckResult,
+    OnlineDetails,
+    OnlineStatus,
+    OnlineProvider,
+    OnlineProviderRegistry,
+} from './online';
 
-export type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus };
+export type {
+    OnlineCheckOptions,
+    OnlineCheckResult,
+    OnlineDetails,
+    OnlineStatus,
+    OnlineProvider,
+    OnlineProviderRegistry,
+};
 
 /**
  * Options for {@link validateTaxId} / {@link validateTaxIds}.
@@ -197,17 +218,25 @@ async function validateTaxId(
 
     let online: OnlineCheckResult = { status: 'not_requested' };
     if (opts.online) {
+        const customProvider = opts.registry
+            ? opts.registry.resolve(match.onlineCountry ?? match.country, matchedType)
+            : null;
+        const allowedByCustomRegistry = customProvider !== null
+            && customProvider.id !== 'vies'
+            && customProvider.id !== 'abr';
+
         if (!localValid) {
             // Don't spend a registry round-trip on an ID that already failed locally
             online = { status: 'skipped' };
-        } else if (!onlineCheckPresent) {
+        } else if (!onlineCheckPresent && !allowedByCustomRegistry) {
             // `endpoint` is only a transport for browser use; it does not make an ID type
             // checkable. Otherwise a personal code (e.g. IT Codice Fiscale) would be sent to
             // VIES as a VAT number, come back "invalid", and wrongly fail validation.
             online = { status: 'not_supported' };
         } else {
             // The matched entry decides the registry (e.g. XI for a Northern Ireland number under GB)
-            online = await checkOnline(match.onlineCountry as string, taxId, opts);
+            const targetCountry = match.onlineCountry ?? match.country;
+            online = await checkOnline(targetCountry, taxId, opts.registry ? { ...opts, matchedType } : opts);
         }
         if (debug) {
             // Do not print registry details: they contain the trader's name and address.
@@ -375,5 +404,19 @@ function getTaxIdInfo(countryCode: string): TaxIdTypeInfo[] | string {
     }));
 }
 
-export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, checkOnline };
+export {
+    validateTaxId,
+    validateTaxIds,
+    getSupportedCountries,
+    isCountrySupported,
+    getTaxIdInfo,
+    sanitize,
+    maskTaxId,
+    checkOnline,
+    createOnlineProviderRegistry,
+    createProxyProvider,
+    defaultProviderRegistry,
+    viesProvider,
+    abrProvider,
+};
 export default validateTaxId;
