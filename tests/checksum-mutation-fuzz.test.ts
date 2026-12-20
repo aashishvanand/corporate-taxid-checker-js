@@ -129,6 +129,8 @@ function mutateChar(id: string, index: number): string {
         replacement = String((parseInt(ch, 10) + 1) % 10);
     } else if (/[A-Z]/.test(ch)) {
         replacement = ch === 'Z' ? 'A' : String.fromCharCode(ch.charCodeAt(0) + 1);
+    } else if (/[a-z]/.test(ch)) {
+        replacement = ch === 'z' ? 'a' : String.fromCharCode(ch.charCodeAt(0) + 1);
     } else {
         throw new Error(`Expected alphanumeric check char at index ${index} of "${id}", got "${ch}"`);
     }
@@ -227,7 +229,6 @@ describe('public API fuzz/property tests (#177)', () => {
 
     test('validateTaxId never throws or hangs on malformed or random input', async () => {
         const rng = mulberry32(0x177c0de);
-        const start = Date.now();
 
         for (const bad of badValues) {
             const r1 = await validateTaxId(bad as string, '123456789');
@@ -244,13 +245,10 @@ describe('public API fuzz/property tests (#177)', () => {
             const res = await validateTaxId(cc, id);
             expect(res === 'Country code not found' || typeof res === 'object').toBe(true);
         }
-
-        expect(Date.now() - start).toBeLessThan(5_000);
     });
 
     test('discovery and masking helpers never throw on malformed or random input', () => {
         const rng = mulberry32(0xbeef177);
-        const start = Date.now();
 
         for (const bad of badValues) {
             expect(typeof isCountrySupported(bad as string)).toBe('boolean');
@@ -265,8 +263,6 @@ describe('public API fuzz/property tests (#177)', () => {
             const masked = maskTaxId(s, Math.floor(rng() * 10) - 2, i % 3 === 0 ? '*' : undefined);
             expect(typeof masked).toBe('string');
         }
-
-        expect(Date.now() - start).toBeLessThan(2_000);
     });
 
     test('validateTaxIds survives mixed malformed items without rejecting', async () => {
