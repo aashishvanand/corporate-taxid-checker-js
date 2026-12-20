@@ -51,6 +51,16 @@ function resolveOptions(options: boolean | ValidateOptions | undefined, debug: b
  * }
  * ```
  */
+/** Structured offline validation error codes. */
+export type ValidationErrorCode =
+    | 'COUNTRY_NOT_SUPPORTED'
+    | 'INVALID_INPUT'
+    | 'FORMAT_MISMATCH'
+    | 'CHECKSUM_MISMATCH';
+
+/** Highest validation tier that actually ran for a result. */
+export type ValidationLevel = 'format' | 'checksum' | 'registry';
+
 export interface TaxIdValidationResult {
     /**
      * Overall validity: regex must match, checksum must pass (when one exists), and — when an
@@ -78,6 +88,10 @@ export interface TaxIdValidationResult {
     matchedType?: string;
     /** Human-readable label for the matched type (e.g., "Value Added Tax", "Employer Identification Number") */
     matchedLabel?: string;
+    /** Highest validation level performed (`'format'`, `'checksum'`, or `'registry'`) */
+    validationLevel: ValidationLevel;
+    /** Structured offline error code when validation fails locally */
+    errorCode?: ValidationErrorCode;
 }
 
 /**
@@ -139,6 +153,22 @@ function invalidInputResult(onlineRequested: boolean): TaxIdValidationResult {
         onlineCheckPresent: false,
         onlineCheck: false,
         onlineStatus: onlineRequested ? 'skipped' : 'not_requested',
+        validationLevel: 'format',
+        errorCode: 'INVALID_INPUT',
+    };
+}
+
+function unsupportedCountryResult(onlineRequested: boolean): TaxIdValidationResult {
+    return {
+        isValid: false,
+        regexValid: false,
+        checkSumCheckPresent: false,
+        checkSum: false,
+        onlineCheckPresent: false,
+        onlineCheck: false,
+        onlineStatus: onlineRequested ? 'skipped' : 'not_requested',
+        validationLevel: 'format',
+        errorCode: 'COUNTRY_NOT_SUPPORTED',
     };
 }
 
@@ -224,6 +254,13 @@ async function validateTaxId(
         else if (opts.strict && online.status !== 'valid') isValid = false;
     }
 
+    const validationLevel: ValidationLevel =
+        online.status === 'valid' || online.status === 'invalid'
+            ? 'registry'
+            : checkSumCheckPresent && regexValid
+                ? 'checksum'
+                : 'format';
+
     const result: TaxIdValidationResult = {
         isValid,
         regexValid,
@@ -233,11 +270,33 @@ async function validateTaxId(
         onlineCheck: online.status === 'valid',
         onlineStatus: online.status,
         matchedType,
-        matchedLabel
+        matchedLabel,
+        validationLevel,
     };
+    if (!regexValid) result.errorCode = 'FORMAT_MISMATCH';
+    else if (checkSumCheckPresent && !checkSumValid) result.errorCode = 'CHECKSUM_MISMATCH';
     if (online.details) result.onlineDetails = online.details;
     if (online.reason) result.onlineReason = online.reason;
     return result;
+}
+
+/**
+ * Like {@link validateTaxId}, but always returns a {@link TaxIdValidationResult} object.
+ * Unsupported countries resolve with `isValid: false` and `errorCode: 'COUNTRY_NOT_SUPPORTED'`
+ * instead of the legacy `"Country code not found"` string.
+ */
+async function validateTaxIdSafe(
+    countryCode: string,
+    taxId: string,
+    options: boolean | ValidateOptions = false,
+    debug: boolean = false
+): Promise<TaxIdValidationResult> {
+    const res = await validateTaxId(countryCode, taxId, options, debug);
+    if (typeof res === 'string') {
+        const opts = resolveOptions(options, debug);
+        return unsupportedCountryResult(!!opts.online);
+    }
+    return res;
 }
 
 /**
@@ -375,5 +434,5 @@ function getTaxIdInfo(countryCode: string): TaxIdTypeInfo[] | string {
     }));
 }
 
-export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, checkOnline };
+export { validateTaxId, validateTaxIdSafe, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, checkOnline };
 export default validateTaxId;
