@@ -98,13 +98,31 @@ export interface BulkValidationItem {
     taxId: string;
 }
 
+/** Structured error attached to a bulk item when validation returns a string error. */
+export interface BulkItemError {
+    code: 'COUNTRY_NOT_SUPPORTED' | 'VALIDATION_FAILED';
+    message: string;
+}
+
 /**
  * Result of a single item in a bulk validation batch.
- * Extends {@link BulkValidationItem} with the validation result.
+ * Preserves caller metadata fields (e.g. `invoiceId`) via generic parameter `T`.
  */
-export interface BulkValidationResult extends BulkValidationItem {
+export type BulkValidationResult<T extends BulkValidationItem = BulkValidationItem> = T & {
     /** Validation result, or an error string (e.g., "Country code not found") */
     result: TaxIdValidationResult | string;
+    /** Structured error descriptor when `result` is a string error */
+    error?: BulkItemError;
+};
+
+/** Aggregate counts returned by {@link summarizeBulkResults}. */
+export interface BulkValidationSummary {
+    total: number;
+    valid: number;
+    invalid: number;
+    unavailable: number;
+    unsupported: number;
+    errors: number;
 }
 
 /**
@@ -240,10 +258,48 @@ async function validateTaxId(
     return result;
 }
 
+async function runBulkItem<T extends BulkValidationItem>(
+    item: T,
+    opts: ValidateOptions
+): Promise<BulkValidationResult<T>> {
+    // A malformed item (or throwing getter) must not reject the whole batch.
+    let countryCode = '';
+    let taxId = '';
+    let result: TaxIdValidationResult | string;
+    const extras: Record<string, unknown> = {};
+    if (item && typeof item === 'object') {
+        for (const key of Object.keys(item)) {
+            if (key === 'countryCode' || key === 'taxId' || key === 'result' || key === 'error') continue;
+            try {
+                extras[key] = (item as Record<string, unknown>)[key];
+            } catch {
+                // Skip unreadable metadata property.
+            }
+        }
+    }
+    try {
+        countryCode = item && typeof item.countryCode === 'string' ? item.countryCode : '';
+        taxId = item && typeof item.taxId === 'string' ? item.taxId : '';
+        result = await validateTaxId(countryCode, taxId, opts);
+    } catch {
+        // One unexpected failure (a throwing custom fetch, a validator bug) costs only this
+        // item: the rest of the batch still gets its results.
+        result = 'Validation failed';
+    }
+    const out = { ...extras, countryCode, taxId, result } as BulkValidationResult<T>;
+    if (typeof result === 'string') {
+        out.error = {
+            code: result === 'Country code not found' ? 'COUNTRY_NOT_SUPPORTED' : 'VALIDATION_FAILED',
+            message: result,
+        };
+    }
+    return out;
+}
+
 /**
- * Validates multiple tax IDs in parallel.
+ * Validates multiple tax IDs in parallel, preserving caller metadata fields on each item.
  *
- * @param items - Array of country code / tax ID pairs to validate.
+ * @param items - Array of country code / tax ID pairs (optionally carrying caller metadata).
  * @param options - `true` or a {@link ValidateOptions} object to also perform online
  *   verification. Registry lookups are limited to `concurrency` (default 5) at a time,
  *   since VIES rate-limits aggressively.
@@ -253,17 +309,17 @@ async function validateTaxId(
  * @example
  * ```typescript
  * const results = await validateTaxIds([
- *     { countryCode: 'DE', taxId: '123456789' },
- *     { countryCode: 'AT', taxId: 'ATU62123456' },
+ *     { invoiceId: 'inv-1', countryCode: 'DE', taxId: 'DE136695976' },
+ *     { invoiceId: 'inv-2', countryCode: 'AT', taxId: 'ATU12345675' },
  * ]);
- * results.forEach(r => console.log(r.countryCode, r.result));
+ * results.forEach(r => console.log(r.invoiceId, r.result));
  * ```
  */
-async function validateTaxIds(
-    items: BulkValidationItem[],
+async function validateTaxIds<T extends BulkValidationItem = BulkValidationItem>(
+    items: T[],
     options: boolean | ValidateOptions = false,
     debug: boolean = false
-): Promise<BulkValidationResult[]> {
+): Promise<BulkValidationResult<T>[]> {
     const opts = resolveOptions(options, debug);
     if (!Array.isArray(items)) return [];
     // Reject an oversized batch from its length alone, before copying it.
@@ -274,26 +330,11 @@ async function validateTaxIds(
     // A fixed snapshot: a custom fetch that appends to the caller's array during a
     // lookup cannot add work past the maxItems check.
     items = items.slice();
-    const run = async (item: BulkValidationItem): Promise<BulkValidationResult> => {
-        // A malformed item must not reject the whole batch.
-        let countryCode = '';
-        let taxId = '';
-        let result: TaxIdValidationResult | string;
-        try {
-            countryCode = item && typeof item.countryCode === 'string' ? item.countryCode : '';
-            taxId = item && typeof item.taxId === 'string' ? item.taxId : '';
-            result = await validateTaxId(countryCode, taxId, opts);
-        } catch {
-            // One unexpected failure (a throwing custom fetch, a validator bug) costs only this
-            // item: the rest of the batch still gets its results.
-            result = 'Validation failed';
-        }
-        return { countryCode, taxId, result };
-    };
+    const run = (item: T) => runBulkItem(item, opts);
 
     if (!opts.online) return Promise.all(items.map(run));
 
-    const results: BulkValidationResult[] = [];
+    const results: BulkValidationResult<T>[] = [];
     let next = 0;
     const worker = async () => {
         while (next < items.length) {
@@ -307,6 +348,78 @@ async function validateTaxIds(
     const n = Math.max(1, Math.min(limit, items.length));
     await Promise.all(Array.from({ length: n }, worker));
     return results;
+}
+
+/**
+ * Streams bulk validation results as each item completes, bounding in-flight work
+ * by `options.concurrency` (default 5, capped at 50) for large iterables.
+ */
+async function* validateTaxIdsStream<T extends BulkValidationItem = BulkValidationItem>(
+    items: Iterable<T> | AsyncIterable<T>,
+    options: boolean | ValidateOptions = false,
+    debug: boolean = false
+): AsyncGenerator<BulkValidationResult<T>, void, undefined> {
+    const opts = resolveOptions(options, debug);
+    const requested = opts.concurrency;
+    const limit = typeof requested === 'number' && Number.isInteger(requested) && requested > 0
+        ? Math.min(requested, MAX_CONCURRENCY) : 5;
+    const maxItems = opts.maxItems;
+    const hasMax = typeof maxItems === 'number' && Number.isFinite(maxItems) && maxItems >= 0;
+
+    let seen = 0;
+    type Tagged = Promise<{ p: Tagged; value: BulkValidationResult<T> }>;
+    const inFlight = new Set<Tagged>();
+
+    const enqueue = (item: T): void => {
+        const tagged: Tagged = runBulkItem(item, opts).then((value) => ({ p: tagged, value }));
+        inFlight.add(tagged);
+    };
+
+    for await (const item of items) {
+        seen++;
+        if (hasMax && seen > maxItems) {
+            throw new RangeError(`validateTaxIdsStream: exceeded maxItems (${maxItems})`);
+        }
+        enqueue(item);
+        if (inFlight.size >= limit) {
+            const done = await Promise.race(inFlight);
+            inFlight.delete(done.p);
+            yield done.value;
+        }
+    }
+    while (inFlight.size > 0) {
+        const done = await Promise.race(inFlight);
+        inFlight.delete(done.p);
+        yield done.value;
+    }
+}
+
+/** Summarizes counts across a bulk validation result array. */
+function summarizeBulkResults<T extends BulkValidationItem = BulkValidationItem>(
+    results: readonly BulkValidationResult<T>[]
+): BulkValidationSummary {
+    const summary: BulkValidationSummary = {
+        total: results.length,
+        valid: 0,
+        invalid: 0,
+        unavailable: 0,
+        unsupported: 0,
+        errors: 0,
+    };
+    for (const item of results) {
+        if (typeof item.result === 'string') {
+            if (item.error?.code === 'COUNTRY_NOT_SUPPORTED' || item.result === 'Country code not found') {
+                summary.unsupported++;
+            } else {
+                summary.errors++;
+            }
+            continue;
+        }
+        if (item.result.onlineStatus === 'unavailable') summary.unavailable++;
+        if (item.result.isValid) summary.valid++;
+        else summary.invalid++;
+    }
+    return summary;
 }
 
 /**
@@ -375,5 +488,16 @@ function getTaxIdInfo(countryCode: string): TaxIdTypeInfo[] | string {
     }));
 }
 
-export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, checkOnline };
+export {
+    validateTaxId,
+    validateTaxIds,
+    validateTaxIdsStream,
+    summarizeBulkResults,
+    getSupportedCountries,
+    isCountrySupported,
+    getTaxIdInfo,
+    sanitize,
+    maskTaxId,
+    checkOnline,
+};
 export default validateTaxId;
