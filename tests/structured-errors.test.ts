@@ -69,4 +69,33 @@ describe('structured offline errors and validateTaxIdSafe (#169)', () => {
         });
         expect(registryDown).toMatchObject({ isValid: true, onlineStatus: 'unavailable', validationLevel: 'checksum' });
     });
+
+    test('validateTaxIdSafe snapshots options once and catches throwing getters', async () => {
+        let reads = 0;
+        const flakyOpts = {
+            get online() {
+                reads++;
+                return reads === 1;
+            },
+        };
+        const res = await validateTaxIdSafe('ZZ', '12345', flakyOpts);
+        expect(reads).toBe(1);
+        expect(res).toMatchObject({
+            isValid: false,
+            errorCode: 'COUNTRY_NOT_SUPPORTED',
+            onlineStatus: 'skipped',
+        });
+
+        const throwingOpts = {
+            get online(): boolean {
+                throw new Error('getter boom');
+            },
+        };
+        const safe = await validateTaxIdSafe('DE', 'DE136695976', throwingOpts);
+        expect(safe).toMatchObject({
+            isValid: false,
+            validationLevel: 'format',
+            errorCode: 'INVALID_INPUT',
+        });
+    });
 });
