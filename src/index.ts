@@ -1,11 +1,13 @@
 import { sanitize, maskTaxId } from './utils';
 import { checkOnline } from './online';
+import { createTaxIdToolExecutor } from './tools';
+import type { ToolExecutionOptions, TaxIdToolName, ToolExecutionError } from './tools';
 import {
     countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
 } from './match';
 import type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus } from './online';
 
-export type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus };
+export type { OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus, ToolExecutionOptions, TaxIdToolName, ToolExecutionError };
 
 /**
  * Options for {@link validateTaxId} / {@link validateTaxIds}.
@@ -375,5 +377,20 @@ function getTaxIdInfo(countryCode: string): TaxIdTypeInfo[] | string {
     }));
 }
 
-export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, checkOnline };
+/**
+ * Executes one of the LLM tool definitions from `corporate-taxid-checker-js/tools`.
+ * Secrets and transport controls (`abrGuid`, `endpoint`, `endpointHeaders`, `fetch`, `signal`)
+ * are taken only from `options` (server-side), never from LLM-provided `args`.
+ */
+const executeTaxIdTool = createTaxIdToolExecutor({
+    validateTaxId,
+    validateTaxIds,
+    getSupportedCountries,
+    isCountrySupported,
+    getTaxIdInfo,
+    sanitize,
+    maskTaxId,
+});
+
+export { validateTaxId, validateTaxIds, getSupportedCountries, isCountrySupported, getTaxIdInfo, sanitize, maskTaxId, checkOnline, executeTaxIdTool };
 export default validateTaxId;
