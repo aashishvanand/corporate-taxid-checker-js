@@ -393,9 +393,9 @@ async function validateTaxIdSafe(
     options: boolean | ValidateOptions = false,
     debug: boolean = false
 ): Promise<TaxIdValidationResult> {
+    const onlineRequested = options === true || (typeof options === 'object' && options !== null && !!options.online);
     const res = await validateTaxId(countryCode, taxId, options, debug);
     if (typeof res === 'string') {
-        const onlineRequested = options === true || (typeof options === 'object' && options !== null && !!options.online);
         return unsupportedCountryResult(onlineRequested);
     }
     return res;
