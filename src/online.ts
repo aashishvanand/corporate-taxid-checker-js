@@ -591,9 +591,18 @@ export async function checkOnline(
         try {
             if (selectedProvider) {
                 const raw = await selectedProvider.check(code, taxId, options);
-                last = options.registry
-                    ? { ...sanitizeProxyResponse(raw), provider: cleanCode(raw?.provider) ?? selectedProvider.id }
-                    : raw;
+                if (options.registry) {
+                    const sanitized: AttemptResult = {
+                        ...sanitizeProxyResponse(raw),
+                        provider: cleanCode(raw?.provider) ?? selectedProvider.id,
+                    };
+                    if (typeof raw?.retryAfterMs === 'number' && Number.isFinite(raw.retryAfterMs) && raw.retryAfterMs >= 0) {
+                        sanitized.retryAfterMs = Math.min(raw.retryAfterMs, RETRY_MAX_MS);
+                    }
+                    last = sanitized;
+                } else {
+                    last = raw;
+                }
             } else {
                 last = await checkViaEndpoint(code, taxId, options);
             }

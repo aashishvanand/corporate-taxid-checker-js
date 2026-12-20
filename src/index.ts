@@ -236,7 +236,7 @@ async function validateTaxId(
         } else {
             // The matched entry decides the registry (e.g. XI for a Northern Ireland number under GB)
             const targetCountry = match.onlineCountry ?? match.country;
-            online = await checkOnline(targetCountry, taxId, opts.registry ? { ...opts, matchedType } : opts);
+            online = await checkOnline(targetCountry, taxId, { ...opts, matchedType });
         }
         if (debug) {
             // Do not print registry details: they contain the trader's name and address.
