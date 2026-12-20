@@ -15,9 +15,11 @@ async function main() {
     let tarballPath = null;
 
     try {
-        const packOut = execFileSync('npm', ['pack', '--pack-destination', tmpDir, '--json'], {
+        const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+        const packOut = execFileSync(npmCmd, ['pack', '--pack-destination', tmpDir, '--json'], {
             cwd: repoRoot,
             encoding: 'utf8',
+            shell: process.platform === 'win32',
         });
         const [{ filename }] = JSON.parse(packOut);
         tarballPath = path.join(tmpDir, filename);
@@ -65,9 +67,10 @@ async function main() {
 
         // UMD browser bundle
         const umdSource = fs.readFileSync(path.join(pkgDir, 'dist/corporate-taxid-checker.js'), 'utf8');
-        const sandbox = { globalThis: {}, console, fetch: undefined };
+        const sandbox = { console, fetch: undefined };
         sandbox.window = sandbox;
         sandbox.self = sandbox;
+        sandbox.globalThis = sandbox;
         vm.runInNewContext(umdSource, sandbox);
         const umdGlobal = sandbox.TaxidValidator || sandbox.window.TaxidValidator || sandbox.globalThis.TaxidValidator;
         assert.ok(umdGlobal && typeof umdGlobal.validateTaxId === 'function', 'UMD global validateTaxId missing');
