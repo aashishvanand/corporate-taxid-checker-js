@@ -537,7 +537,8 @@ function onlineCacheKey(
                     .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
             ))}`
             : '';
-        return `proxy:${endpoint}${headerScope}:${code}:${taxId.trim().toUpperCase().replace(/[\s./-]/g, '')}`;
+        // Use the exact taxId sent in the outgoing JSON payload so differently formatted inputs stay distinct.
+        return `proxy:${endpoint}${headerScope}:${code}:${taxId}`;
     }
     if (provider === 'vies') {
         return `vies:${VIES_COUNTRIES[code] ?? code}:${normalizeForVies(code, taxId)}`;
@@ -559,8 +560,20 @@ function resolveCacheTtl(status: OnlineStatus, configuredTtlMs: number | undefin
     return status === 'valid' ? DEFAULT_CACHE_TTL_VALID_MS : DEFAULT_CACHE_TTL_INVALID_MS;
 }
 
-/** Active in-flight promises for `dedupe: true` calls; entries are removed as soon as settled. */
-const inFlightLookups = new Map<string, Promise<OnlineCheckResult>>();
+/** Sentinel key used when callers rely on the global fetch implementation. */
+const DEFAULT_FETCH_KEY = {};
+/** Active in-flight promises partitioned by effective fetch transport; entries are deleted on settlement. */
+const inFlightByFetch = new WeakMap<object, Map<string, Promise<OnlineCheckResult>>>();
+
+function getInFlightMap(fetchFn: typeof fetch | undefined): Map<string, Promise<OnlineCheckResult>> {
+    const bucketKey = (fetchFn ?? DEFAULT_FETCH_KEY) as object;
+    let map = inFlightByFetch.get(bucketKey);
+    if (!map) {
+        map = new Map();
+        inFlightByFetch.set(bucketKey, map);
+    }
+    return map;
+}
 
 async function executeOnlineLookup(
     code: string,
@@ -622,16 +635,20 @@ export async function checkOnline(
     const provider = getOnlineProvider(code);
     if (!provider && !options.endpoint) return { status: 'not_supported' };
 
-    const useCache = !!options.cache;
-    const useDedupe = options.dedupe === true && !options.signal;
+    const snapshot: OnlineCheckOptions = {
+        ...options,
+        endpointHeaders: options.endpointHeaders ? { ...options.endpointHeaders } : undefined,
+    };
+    const useCache = !!snapshot.cache;
+    const useDedupe = snapshot.dedupe === true && !snapshot.signal;
     if (!useCache && !useDedupe) {
-        return executeOnlineLookup(code, taxId, provider, options);
+        return executeOnlineLookup(code, taxId, provider, snapshot);
     }
 
-    const key = onlineCacheKey(code, taxId, provider, options);
-    if (useCache && options.cache) {
+    const key = onlineCacheKey(code, taxId, provider, snapshot);
+    if (useCache && snapshot.cache) {
         try {
-            const cached = await options.cache.get(key);
+            const cached = await snapshot.cache.get(key);
             if (cached && typeof cached === 'object' && typeof cached.status === 'string') {
                 return cloneResult(cached);
             }
@@ -640,27 +657,35 @@ export async function checkOnline(
         }
     }
 
+    let result: OnlineCheckResult;
     if (useDedupe) {
-        const existing = inFlightLookups.get(key);
+        const inFlightLookups = getInFlightMap(snapshot.fetch);
+        const dedupeKey = `${key}|timeout=${resolveTimeout(snapshot.timeoutMs)}|retries=${resolveRetries(snapshot.retries)}`;
+        const existing = inFlightLookups.get(dedupeKey);
         if (existing) {
-            return cloneResult(await existing);
+            result = await existing;
+        } else {
+            const lookupPromise = executeOnlineLookup(code, taxId, provider, snapshot);
+            inFlightLookups.set(dedupeKey, lookupPromise);
+            lookupPromise.finally(() => {
+                if (inFlightLookups.get(dedupeKey) === lookupPromise) {
+                    inFlightLookups.delete(dedupeKey);
+                    if (inFlightLookups.size === 0) {
+                        inFlightByFetch.delete((snapshot.fetch ?? DEFAULT_FETCH_KEY) as object);
+                    }
+                }
+            });
+            result = await lookupPromise;
         }
+    } else {
+        result = await executeOnlineLookup(code, taxId, provider, snapshot);
     }
 
-    const lookupPromise = executeOnlineLookup(code, taxId, provider, options);
-    if (useDedupe) {
-        inFlightLookups.set(key, lookupPromise);
-        lookupPromise.finally(() => {
-            if (inFlightLookups.get(key) === lookupPromise) inFlightLookups.delete(key);
-        });
-    }
-
-    const result = await lookupPromise;
-    if (useCache && options.cache) {
-        const ttlMs = resolveCacheTtl(result.status, options.cacheTtlMs);
+    if (useCache && snapshot.cache) {
+        const ttlMs = resolveCacheTtl(result.status, snapshot.cacheTtlMs);
         if (ttlMs !== null) {
             try {
-                await options.cache.set(key, cloneResult(result), ttlMs);
+                await snapshot.cache.set(key, cloneResult(result), ttlMs);
             } catch {
                 // Ignore cache write errors.
             }

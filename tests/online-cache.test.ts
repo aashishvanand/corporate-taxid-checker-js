@@ -196,4 +196,62 @@ describe('online in-flight deduplication and TTL cache (#166)', () => {
         expect(keys.join('\n')).not.toContain('guid-alpha');
         expect(keys.join('\n')).not.toContain('guid-beta');
     });
+
+    test('proxy cache keys preserve exact taxId formatting', async () => {
+        const proxyFetch = jest.fn(async () => jsonReply({ status: 'valid' }));
+        const cache = createMemoryOnlineCache();
+        await checkOnline('BE', 'BE 0417.497.106', {
+            endpoint: 'https://proxy.test/check',
+            fetch: proxyFetch as unknown as typeof fetch,
+            cache,
+        });
+        await checkOnline('BE', 'BE0417497106', {
+            endpoint: 'https://proxy.test/check',
+            fetch: proxyFetch as unknown as typeof fetch,
+            cache,
+        });
+        expect(proxyFetch).toHaveBeenCalledTimes(2);
+    });
+
+    test('dedupe partitions by fetch transport and execution policy, and writes joiner cache', async () => {
+        const gate = deferred<void>();
+        const fetchA = jest.fn(async () => { await gate.promise; return jsonReply(VIES_VALID); });
+        const fetchB = jest.fn(async () => jsonReply({ valid: false }));
+
+        // Different fetch implementations must not share in-flight promises.
+        const pA = checkOnline('BE', 'BE0417497106', { fetch: fetchA as unknown as typeof fetch, dedupe: true });
+        const pB = checkOnline('BE', 'BE0417497106', { fetch: fetchB as unknown as typeof fetch, dedupe: true });
+
+        // Joiner with same fetch + policy + its own cache must populate that cache after sharing.
+        const joinerCache = createMemoryOnlineCache();
+        const pJoin = checkOnline('BE', 'BE0417497106', {
+            fetch: fetchA as unknown as typeof fetch,
+            dedupe: true,
+            cache: joinerCache,
+        });
+
+        // Different retry policy must not share the in-flight promise.
+        const pDiffRetry = checkOnline('BE', 'BE0417497106', {
+            fetch: fetchA as unknown as typeof fetch,
+            dedupe: true,
+            retries: 0,
+        });
+
+        gate.resolve();
+        const [rA, rB, rJoin, rDiff] = await Promise.all([pA, pB, pJoin, pDiffRetry]);
+        expect(rA.status).toBe('valid');
+        expect(rB.status).toBe('invalid');
+        expect(rJoin.status).toBe('valid');
+        expect(rDiff.status).toBe('valid');
+        expect(fetchA).toHaveBeenCalledTimes(2); // pA (+ pJoin) and pDiffRetry
+        expect(fetchB).toHaveBeenCalledTimes(1);
+
+        // Subsequent lookup using joinerCache must hit cache without calling fetchA again.
+        const afterJoin = await checkOnline('BE', 'BE0417497106', {
+            fetch: fetchA as unknown as typeof fetch,
+            cache: joinerCache,
+        });
+        expect(afterJoin.status).toBe('valid');
+        expect(fetchA).toHaveBeenCalledTimes(2);
+    });
 });
