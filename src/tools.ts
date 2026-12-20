@@ -337,6 +337,9 @@ export function createTaxIdToolExecutor(
                     if (!Array.isArray(input.items)) {
                         return { error: 'INVALID_ARGUMENTS', message: 'items must be an array.' } satisfies ToolExecutionError;
                     }
+                    if (typeof opts.maxItems === 'number' && Number.isFinite(opts.maxItems) && opts.maxItems >= 0 && input.items.length > opts.maxItems) {
+                        return { error: 'TOOL_ERROR', message: `validateTaxIds: ${input.items.length} items exceeds maxItems (${opts.maxItems})` } satisfies ToolExecutionError;
+                    }
                     const items: Array<{ countryCode: string; taxId: string }> = [];
                     for (const item of input.items) {
                         if (!isRecord(item) || typeof item.countryCode !== 'string' || typeof item.taxId !== 'string') {
