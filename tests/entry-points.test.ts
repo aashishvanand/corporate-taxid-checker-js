@@ -42,6 +42,8 @@ describe('offline and online entry points (#167)', () => {
         const onlinePath = path.resolve(__dirname, '../lib/online.js');
         if (!fs.existsSync(onlinePath)) return;
         const size = fs.statSync(onlinePath).size;
-        expect(size).toBeLessThan(20 * 1024);
+        // Budget includes VIES requester VAT handling; country regex data would push this
+        // well past 100 KiB.
+        expect(size).toBeLessThan(24 * 1024);
     });
 });
