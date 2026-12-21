@@ -509,8 +509,8 @@ export function createOnlineProviderRegistry(
             if (typeof countryCode !== 'string' || countryCode.length > 8) return null;
             const code = countryCode.trim().toUpperCase();
             if (!/^[A-Z]{2}$/.test(code)) return null;
-            for (const provider of list) {
-                if (provider.supports(code, matchedType)) return provider;
+            for (let i = 0; i < list.length; i++) {
+                if (list[i].supports(code, matchedType)) return list[i];
             }
             return null;
         },
