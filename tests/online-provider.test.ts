@@ -10,33 +10,37 @@ import validateTaxId, {
 } from '../src/index';
 
 describe('online provider interface and custom registries (#172)', () => {
-    test('defaultProviderRegistry exposes vies and abr safely', () => {
-        expect(defaultProviderRegistry.providers.map((p) => p.id)).toEqual(['vies', 'abr']);
+    test('defaultProviderRegistry exposes built-in providers safely', () => {
+        expect(defaultProviderRegistry.providers.map((p) => p.id)).toEqual(['vies', 'abr', 'hmrc', 'brreg', 'swiss_uid']);
         expect(defaultProviderRegistry.resolve('BE')?.id).toBe('vies');
         expect(defaultProviderRegistry.resolve('EL')?.id).toBe('vies');
         expect(defaultProviderRegistry.resolve('XI')?.id).toBe('vies');
         expect(defaultProviderRegistry.resolve('AU')?.id).toBe('abr');
+        expect(defaultProviderRegistry.resolve('GB', 'gb_vat')?.id).toBe('hmrc');
+        expect(defaultProviderRegistry.resolve('NO', 'no_mva')?.id).toBe('brreg');
+        expect(defaultProviderRegistry.resolve('CH', 'ch_vat')?.id).toBe('swiss_uid');
+        expect(defaultProviderRegistry.resolve('LI', 'li_uid')?.id).toBe('swiss_uid');
         expect(defaultProviderRegistry.resolve('US')).toBeNull();
     });
 
     test('custom registry is isolated and sanitizes provider responses', async () => {
         const calls: string[] = [];
-        const swissProvider: OnlineProvider = {
-            id: 'ch-uid',
-            supports: (cc, matchedType) => cc === 'CH' && (!matchedType || matchedType === 'ch_vat'),
+        const customProvider: OnlineProvider = {
+            id: 'custom-jp',
+            supports: (cc) => cc === 'JP',
             async check(cc, taxId) {
                 calls.push(`${cc}:${taxId}`);
-                return { status: 'valid', details: { name: 'Example AG' } };
+                return { status: 'valid', details: { name: 'Example KK' } };
             },
         };
-        const registry = createOnlineProviderRegistry([swissProvider]);
+        const registry = createOnlineProviderRegistry([customProvider]);
 
         // Isolated: does not affect defaultProviderRegistry
-        expect(defaultProviderRegistry.resolve('CH')).toBeNull();
+        expect(defaultProviderRegistry.resolve('JP')).toBeNull();
 
-        const res = await validateTaxId('CH', 'CHE-100.155.212 MWST', { online: true, registry });
-        expect(res).toMatchObject({ isValid: true, onlineStatus: 'valid', onlineDetails: { name: 'Example AG' } });
-        expect(calls).toEqual(['CH:CHE-100.155.212 MWST']);
+        const res = await validateTaxId('JP', '5835678256246', { online: true, registry });
+        expect(res).toMatchObject({ isValid: true, onlineStatus: 'valid', onlineDetails: { name: 'Example KK' } });
+        expect(calls).toEqual(['JP:5835678256246']);
 
         // Bad status from a buggy custom provider is sanitized to unavailable
         const buggy: OnlineProvider = {

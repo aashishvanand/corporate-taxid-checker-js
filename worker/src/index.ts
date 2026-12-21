@@ -41,6 +41,8 @@ export interface Env {
     ALLOWED_ORIGINS?: string;
     /** ABN Lookup GUID (secret): `wrangler secret put ABR_GUID` */
     ABR_GUID?: string;
+    /** Optional UK HMRC OAuth bearer access token (secret): `wrangler secret put HMRC_ACCESS_TOKEN` */
+    HMRC_ACCESS_TOKEN?: string;
     /**
      * Optional shared secret. When set, requests must send it as
      * `Authorization: Bearer <token>` or `X-API-Token: <token>`.
@@ -126,7 +128,19 @@ async function readBodyWithLimit(req: Request, limit: number): Promise<string | 
  * whether the caller sent GR or EL, XI for Northern Ireland whether it sent XI or GB).
  */
 export function cacheKey(onlineCountry: string, taxId: string): Request {
-    const id = getOnlineProvider(onlineCountry) === 'abr' ? taxId.replace(/\D/g, '') : normalizeForVies(onlineCountry, taxId);
+    const provider = getOnlineProvider(onlineCountry);
+    let id: string;
+    if (provider === 'abr') {
+        id = taxId.replace(/\D/g, '');
+    } else if (provider === 'brreg') {
+        id = taxId.toUpperCase().replace(/[\s./-]/g, '').replace(/^NO/, '').replace(/MVA$/, '');
+    } else if (provider === 'swiss_uid') {
+        id = taxId.toUpperCase().replace(/[\s./-]/g, '').replace(/(MWST|TVA|IVA|TPV)$/, '');
+    } else if (provider === 'hmrc') {
+        id = taxId.toUpperCase().replace(/[\s./-]/g, '').replace(/^GB/, '');
+    } else {
+        id = normalizeForVies(onlineCountry, taxId);
+    }
     return new Request(`https://online-check.cache/${onlineCountry}/${encodeURIComponent(id)}`);
 }
 
@@ -209,25 +223,42 @@ export async function handle(req: Request, env: Env, ctx?: { waitUntil(p: Promis
     }
     const { onlineCountry } = decision;
 
-    const cache = typeof caches !== 'undefined' ? (caches as any).default as Cache : undefined;
-    const key = cacheKey(onlineCountry, taxId);
-    if (cache) {
+    const hasHmrcRequester = body?.hmrcRequesterVrn !== undefined && getOnlineProvider(onlineCountry) === 'hmrc';
+    let hmrcRequesterVrn: string | undefined;
+    if (hasHmrcRequester) {
+        const rawReqVrn = typeof body?.hmrcRequesterVrn === 'string' ? body.hmrcRequesterVrn.trim() : '';
+        const reqDecision = rawReqVrn ? localDecision('GB', rawReqVrn) : null;
+        if (!reqDecision || !reqDecision.ok || getOnlineProvider(reqDecision.onlineCountry) !== 'hmrc') {
+            return json({ status: 'invalid', provider: 'hmrc', reason: 'INVALID_REQUESTER_VRN' } satisfies OnlineCheckResult, 200, cors);
+        }
+        hmrcRequesterVrn = rawReqVrn;
+    }
+
+    const cache = !hasHmrcRequester && typeof caches !== 'undefined' ? (caches as any).default as Cache : undefined;
+    const key = cache ? cacheKey(onlineCountry, taxId) : undefined;
+    if (cache && key) {
         const hit = await cache.match(key);
         if (hit) return json(await hit.json(), 200, cors, { 'X-Cache': 'HIT' });
     }
 
-    const result = await checkOnline(onlineCountry, taxId, { abrGuid: env.ABR_GUID, timeoutMs: 8000, retries: 1 });
+    const result = await checkOnline(onlineCountry, taxId, {
+        abrGuid: env.ABR_GUID,
+        hmrcAccessToken: env.HMRC_ACCESS_TOKEN,
+        hmrcRequesterVrn,
+        timeoutMs: 8000,
+        retries: 1,
+    });
 
     // Never cache "unavailable": the next request should try the registry again
     const ttl = result.status === 'valid' ? VALID_TTL : result.status === 'invalid' ? INVALID_TTL : 0;
-    if (cache && ttl > 0) {
+    if (cache && key && ttl > 0) {
         const put = cache.put(key, new Response(JSON.stringify(result), {
             headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ttl}` },
         }));
         if (ctx) ctx.waitUntil(put); else await put;
     }
 
-    return json(result, 200, cors, { 'X-Cache': 'MISS' });
+    return json(result, 200, cors, { 'X-Cache': hasHmrcRequester ? 'BYPASS' : 'MISS' });
 }
 
 export default {

@@ -4,6 +4,8 @@
  * dependency on `src/online.ts` (fetch / retry code).
  */
 
+export type OnlineProviderId = 'vies' | 'abr' | 'hmrc' | 'brreg' | 'swiss_uid';
+
 /** VIES uses EL for Greece and XI for Northern Ireland; everything else matches ISO 3166-1. */
 export const VIES_COUNTRIES: Record<string, string> = {
     AT: 'AT', BE: 'BE', BG: 'BG', CY: 'CY', CZ: 'CZ', DE: 'DE', DK: 'DK', EE: 'EE',
@@ -13,10 +15,13 @@ export const VIES_COUNTRIES: Record<string, string> = {
 };
 
 /** Returns the registry that handles a country code, if any. */
-export function getOnlineProvider(countryCode: string): 'vies' | 'abr' | null {
+export function getOnlineProvider(countryCode: string): OnlineProviderId | null {
     if (typeof countryCode !== 'string' || countryCode.length > 8) return null;
     const code = countryCode.trim().toUpperCase();
     if (VIES_COUNTRIES[code]) return 'vies';
     if (code === 'AU') return 'abr';
+    if (code === 'GB') return 'hmrc';
+    if (code === 'NO') return 'brreg';
+    if (code === 'CH' || code === 'LI') return 'swiss_uid';
     return null;
 }

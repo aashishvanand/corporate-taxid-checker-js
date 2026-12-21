@@ -9,7 +9,11 @@ import {
     defaultProviderRegistry,
     viesProvider,
     abrProvider,
+    hmrcProvider,
+    brregProvider,
+    swissUidProvider,
 } from './online';
+import type { OnlineProviderId } from './providers-meta';
 import { createTaxIdToolExecutor } from './tools';
 import type { ToolExecutionOptions, TaxIdToolName, ToolExecutionError } from './tools';
 import {
@@ -204,8 +208,8 @@ export interface TaxIdTypeInfo {
     hasOnlineCheck: boolean;
     /** Regular expression pattern string used to match this tax ID type */
     pattern: string;
-    /** Online registry provider handling this entry (`"vies"`, `"abr"`), or `null` */
-    onlineProvider: 'vies' | 'abr' | null;
+    /** Online registry provider handling this entry (`"vies"`, `"abr"`, `"hmrc"`, `"brreg"`, `"swiss_uid"`), or `null` */
+    onlineProvider: OnlineProviderId | null;
     /** Optional representative example value */
     example?: string;
     /** Optional human-readable display format template */
@@ -796,6 +800,9 @@ export {
     defaultProviderRegistry,
     viesProvider,
     abrProvider,
+    hmrcProvider,
+    brregProvider,
+    swissUidProvider,
     executeTaxIdTool,
 };
 export default validateTaxId;
