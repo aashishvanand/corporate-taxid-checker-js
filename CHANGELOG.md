@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### License
+
+- **Relicensed from GPL-3.0-or-later to MIT.** Versions already on npm (3.0.0 and earlier) keep the license they were published under; the MIT license applies from the next release. The separate commercial license is no longer needed.
+
 ## [3.1.0] - 2026-12-09
 
 ### Security and privacy
