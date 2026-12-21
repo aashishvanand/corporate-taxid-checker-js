@@ -209,25 +209,49 @@ export async function handle(req: Request, env: Env, ctx?: { waitUntil(p: Promis
     }
     const { onlineCountry } = decision;
 
-    const cache = typeof caches !== 'undefined' ? (caches as any).default as Cache : undefined;
-    const key = cacheKey(onlineCountry, taxId);
-    if (cache) {
+    const hasRequester = body?.requesterCountryCode !== undefined || body?.requesterVatNumber !== undefined;
+    let requesterCountryCode: string | undefined;
+    let requesterVatNumber: string | undefined;
+    if (hasRequester) {
+        const rawReqCountry = typeof body?.requesterCountryCode === 'string' ? body.requesterCountryCode.trim().toUpperCase() : '';
+        const rawReqVat = typeof body?.requesterVatNumber === 'string' ? body.requesterVatNumber.trim() : '';
+        if (!/^[A-Z]{2}$/.test(rawReqCountry) || !/^[A-Za-z0-9 . /-]{2,24}$/.test(rawReqVat)) {
+            return json({ status: 'invalid', provider: 'vies', reason: 'INVALID_REQUESTER_VAT' } satisfies OnlineCheckResult, 200, cors);
+        }
+        const reqDecision = localDecision(rawReqCountry, rawReqVat);
+        if (!reqDecision.ok || getOnlineProvider(reqDecision.onlineCountry) !== 'vies') {
+            return json({ status: 'invalid', provider: 'vies', reason: 'INVALID_REQUESTER_VAT' } satisfies OnlineCheckResult, 200, cors);
+        }
+        requesterCountryCode = reqDecision.onlineCountry;
+        requesterVatNumber = rawReqVat;
+    }
+
+    // Consultation numbers are per request (audit proof), so never read or store them in edge cache.
+    const cache = !hasRequester && typeof caches !== 'undefined' ? (caches as any).default as Cache : undefined;
+    const key = cache ? cacheKey(onlineCountry, taxId) : undefined;
+    if (cache && key) {
         const hit = await cache.match(key);
         if (hit) return json(await hit.json(), 200, cors, { 'X-Cache': 'HIT' });
     }
 
-    const result = await checkOnline(onlineCountry, taxId, { abrGuid: env.ABR_GUID, timeoutMs: 8000, retries: 1 });
+    const result = await checkOnline(onlineCountry, taxId, {
+        abrGuid: env.ABR_GUID,
+        timeoutMs: 8000,
+        retries: 1,
+        requesterCountryCode,
+        requesterVatNumber,
+    });
 
     // Never cache "unavailable": the next request should try the registry again
     const ttl = result.status === 'valid' ? VALID_TTL : result.status === 'invalid' ? INVALID_TTL : 0;
-    if (cache && ttl > 0) {
+    if (cache && key && ttl > 0) {
         const put = cache.put(key, new Response(JSON.stringify(result), {
             headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ttl}` },
         }));
         if (ctx) ctx.waitUntil(put); else await put;
     }
 
-    return json(result, 200, cors, { 'X-Cache': 'MISS' });
+    return json(result, 200, cors, { 'X-Cache': hasRequester ? 'BYPASS' : 'MISS' });
 }
 
 export default {
