@@ -297,6 +297,30 @@ async function validateTaxId(
             // checkable. Otherwise a personal code (e.g. IT Codice Fiscale) would be sent to
             // VIES as a VAT number, come back "invalid", and wrongly fail validation.
             online = { status: 'not_supported' };
+        } else if (
+            (opts.requesterCountryCode !== undefined || opts.requesterVatNumber !== undefined)
+            && getOnlineProvider(match.onlineCountry as string) === 'vies'
+        ) {
+            const reqCode = typeof opts.requesterCountryCode === 'string' ? opts.requesterCountryCode.trim().toUpperCase() : '';
+            const reqVat = typeof opts.requesterVatNumber === 'string' ? opts.requesterVatNumber.trim().toUpperCase() : '';
+            const reqMatch = reqCode && reqVat && reqVat.length <= MAX_TAX_ID_LENGTH
+                ? matchTaxId(reqCode, reqVat, debug)
+                : null;
+            const reqValid = reqMatch
+                && reqMatch.regexValid
+                && (!reqMatch.checkSumCheckPresent || reqMatch.checkSum)
+                && reqMatch.onlineCheckPresent
+                && reqMatch.onlineCountry
+                && getOnlineProvider(reqMatch.onlineCountry) === 'vies';
+            if (!reqValid) {
+                online = { status: 'invalid', provider: 'vies', reason: 'INVALID_REQUESTER_VAT' };
+            } else {
+                online = await checkOnline(match.onlineCountry as string, taxId, {
+                    ...opts,
+                    requesterCountryCode: reqMatch.onlineCountry,
+                    requesterVatNumber: reqVat,
+                });
+            }
         } else {
             // The matched entry decides the registry (e.g. XI for a Northern Ireland number under GB)
             online = await checkOnline(match.onlineCountry as string, taxId, opts);
