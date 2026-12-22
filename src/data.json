@@ -440,7 +440,8 @@
                 "label": "Switzerland VAT number",
                 "type": "ch_vat",
                 "regex": "^CHE-\\d{9}(MWST|TVA|IVA|TPV)$|^CHE-\\d{3}\\.\\d{3}\\.\\d{3} (MWST|TVA|IVA|TPV)$",
-                "checksum": true
+                "checksum": true,
+                "online": true
             }
         ]
     },
@@ -777,7 +778,8 @@
                 "label": "United Kingdom VAT number",
                 "type": "gb_vat",
                 "regex": "^(GB)?([0-9]{9}([0-9]{3})?)$",
-                "checksum": true
+                "checksum": true,
+                "online": true
             }
         ]
     },
@@ -1184,7 +1186,8 @@
                 "label": "Liechtensteinian UID number",
                 "type": "li_uid",
                 "regex": "^CHE\\d{9}$",
-                "checksum": false
+                "checksum": false,
+                "online": true
             },
             {
                 "label": "Liechtensteinian VAT number",
@@ -1533,7 +1536,8 @@
                 "label": "Norwegian VAT number",
                 "type": "no_mva",
                 "regex": "^(NO)?\\d{9}(MVA)?$",
-                "checksum": true
+                "checksum": true,
+                "online": true
             },
             {
                 "label": "Norwegian VAT on e-commerce number",
