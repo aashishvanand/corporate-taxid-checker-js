@@ -30,6 +30,10 @@ export interface OnlineDetails {
     address?: string;
     /** Registry-specific status text (e.g. ABR "Active" / "Cancelled") */
     status?: string;
+    /** VIES consultation number (`requestIdentifier`) returned when requester VAT is supplied */
+    consultationNumber?: string;
+    /** Timestamp returned by the registry for the consultation (`requestDate`) */
+    requestDate?: string;
 }
 
 /** Result of {@link checkOnline}. */
@@ -76,6 +80,17 @@ export interface OnlineCheckOptions {
     signal?: AbortSignal;
     /** ABN Lookup GUID for Australian checks. Falls back to the ABR_GUID environment variable. */
     abrGuid?: string;
+    /**
+     * Requester's EU/VIES member state code (e.g. `"DE"`, `"EL"`, `"XI"`). Must be paired with
+     * `requesterVatNumber` so VIES returns a consultation number (`requestIdentifier`) for audit proof.
+     * When set, caching and in-flight deduplication are bypassed because consultation numbers are per request.
+     */
+    requesterCountryCode?: string;
+    /**
+     * Requester's own VAT number (with or without country prefix). Must be paired with
+     * `requesterCountryCode`.
+     */
+    requesterVatNumber?: string;
     /**
      * Share one registry request across identical concurrent in-flight lookups.
      * Opt-in (default `false`); bypassed when `signal` is provided so one caller's abort
@@ -274,13 +289,48 @@ function isSyntaxError(err: unknown): boolean {
     return err instanceof SyntaxError || (err as Error)?.name === 'SyntaxError';
 }
 
+interface ResolvedRequester {
+    countryCode: string;
+    vatNumber: string;
+}
+
+function hasRequesterOption(opts: OnlineCheckOptions): boolean {
+    return opts.requesterCountryCode !== undefined || opts.requesterVatNumber !== undefined;
+}
+
+function resolveViesRequester(opts: OnlineCheckOptions): ResolvedRequester | null | 'invalid' {
+    if (!hasRequesterOption(opts)) return null;
+    if (typeof opts.requesterCountryCode !== 'string' || typeof opts.requesterVatNumber !== 'string') {
+        return 'invalid';
+    }
+    const rawCode = opts.requesterCountryCode.trim().toUpperCase();
+    const rawNumber = opts.requesterVatNumber.trim();
+    if (!rawCode || !rawNumber || rawCode.length > 8 || rawNumber.length > MAX_ONLINE_TAX_ID_LENGTH) {
+        return 'invalid';
+    }
+    const viesCode = VIES_COUNTRIES[rawCode];
+    if (!viesCode) return 'invalid';
+    const vatNumber = normalizeForVies(rawCode, rawNumber);
+    if (!/^[A-Z0-9]{2,24}$/.test(vatNumber)) return 'invalid';
+    return { countryCode: viesCode, vatNumber };
+}
+
 async function checkVies(countryCode: string, taxId: string, opts: OnlineCheckOptions): Promise<OnlineCheckResult> {
     const viesCode = VIES_COUNTRIES[countryCode.toUpperCase()];
     const vatNumber = normalizeForVies(countryCode, taxId);
+    const requester = resolveViesRequester(opts);
+    if (requester === 'invalid') {
+        return { status: 'invalid', provider: 'vies', reason: 'INVALID_REQUESTER_VAT' };
+    }
+    const payload: Record<string, string> = { countryCode: viesCode, vatNumber };
+    if (requester) {
+        payload.requesterMemberStateCode = requester.countryCode;
+        payload.requesterNumber = requester.vatNumber;
+    }
     return withTimeout(VIES_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ countryCode: viesCode, vatNumber }),
+        body: JSON.stringify(payload),
     }, opts, async (res) => {
         if (!res.ok) return withRetryAfter({ status: 'unavailable', provider: 'vies', reason: `HTTP_${res.status}` }, res.headers.get('retry-after'));
         let body: any;
@@ -302,16 +352,31 @@ async function checkVies(countryCode: string, taxId: string, opts: OnlineCheckOp
             return { status: 'unavailable', provider: 'vies', reason: code };
         }
 
+        const consultationNumber = cleanField(body?.requestIdentifier);
+        const requestDate = cleanField(body?.requestDate);
+
         // POST returns `valid`; the GET variant returns `isValid`
         const valid = body?.valid ?? body?.isValid;
         if (valid === true) {
+            const details: OnlineDetails = { name: cleanField(body.name), address: cleanField(body.address) };
+            if (consultationNumber) details.consultationNumber = consultationNumber;
+            if (requestDate) details.requestDate = requestDate;
             return {
                 status: 'valid',
                 provider: 'vies',
-                details: { name: cleanField(body.name), address: cleanField(body.address) },
+                details,
             };
         }
-        if (valid === false) return { status: 'invalid', provider: 'vies', reason: 'NOT_REGISTERED' };
+        if (valid === false) {
+            const result: OnlineCheckResult = { status: 'invalid', provider: 'vies', reason: 'NOT_REGISTERED' };
+            if (consultationNumber || requestDate) {
+                const details: OnlineDetails = {};
+                if (consultationNumber) details.consultationNumber = consultationNumber;
+                if (requestDate) details.requestDate = requestDate;
+                result.details = details;
+            }
+            return result;
+        }
         return { status: 'unavailable', provider: 'vies', reason: 'UNEXPECTED_RESPONSE' };
     });
 }
@@ -382,9 +447,13 @@ function sanitizeProxyResponse(body: unknown): OnlineCheckResult {
         const name = cleanField(d.name);
         const address = cleanField(d.address);
         const status = cleanField(d.status);
+        const consultationNumber = cleanField(d.consultationNumber);
+        const requestDate = cleanField(d.requestDate);
         if (name) details.name = name;
         if (address) details.address = address;
         if (status) details.status = status;
+        if (consultationNumber) details.consultationNumber = consultationNumber;
+        if (requestDate) details.requestDate = requestDate;
         if (Object.keys(details).length > 0) result.details = details;
     }
 
@@ -395,6 +464,17 @@ function sanitizeProxyResponse(body: unknown): OnlineCheckResult {
 }
 
 async function checkViaEndpoint(countryCode: string, taxId: string, opts: OnlineCheckOptions): Promise<OnlineCheckResult> {
+    const payload: Record<string, string> = { countryCode, taxId };
+    if (hasRequesterOption(opts)) {
+        const requester = resolveViesRequester(opts);
+        if (requester === 'invalid') {
+            return { status: 'invalid', provider: 'vies', reason: 'INVALID_REQUESTER_VAT' };
+        }
+        if (requester) {
+            payload.requesterCountryCode = requester.countryCode;
+            payload.requesterVatNumber = requester.vatNumber;
+        }
+    }
     return withTimeout(opts.endpoint as string, {
         method: 'POST',
         headers: {
@@ -402,7 +482,7 @@ async function checkViaEndpoint(countryCode: string, taxId: string, opts: Online
             Accept: 'application/json',
             ...opts.endpointHeaders,
         },
-        body: JSON.stringify({ countryCode, taxId }),
+        body: JSON.stringify(payload),
         // Never follow a redirect: it would re-send the tax ID and any auth header elsewhere.
         redirect: 'error',
     }, opts, async (res) => {
@@ -639,8 +719,9 @@ export async function checkOnline(
         ...options,
         endpointHeaders: options.endpointHeaders ? { ...options.endpointHeaders } : undefined,
     };
-    const useCache = !!snapshot.cache;
-    const useDedupe = snapshot.dedupe === true && !snapshot.signal;
+    const hasRequester = hasRequesterOption(snapshot);
+    const useCache = !!snapshot.cache && !hasRequester;
+    const useDedupe = snapshot.dedupe === true && !snapshot.signal && !hasRequester;
     if (!useCache && !useDedupe) {
         return executeOnlineLookup(code, taxId, provider, snapshot);
     }
