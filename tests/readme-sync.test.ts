@@ -25,7 +25,10 @@ describe('README sync', () => {
 
     test('documents every runtime export from src/index.ts', () => {
         const exportsToCheck = Object.keys(mainExports).filter((name) => name !== 'default');
-        const missing = exportsToCheck.filter((name) => !readme.includes(`\`${name}`));
+        const missing = exportsToCheck.filter((name) => {
+            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return !new RegExp(`\`${escaped}(?:\`|\\()`).test(readme);
+        });
         expect(missing).toEqual([]);
     });
 

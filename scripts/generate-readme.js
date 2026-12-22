@@ -86,7 +86,7 @@ const current = fs.readFileSync(readmeFile, 'utf8');
 const generated = generateReadme(current);
 
 if (process.argv.includes('--check')) {
-    if (current !== generated) {
+    if (current.replace(/\r\n/g, '\n') !== generated.replace(/\r\n/g, '\n')) {
         console.error('README.md generated sections are out of date. Run: node scripts/generate-readme.js');
         process.exit(1);
     }

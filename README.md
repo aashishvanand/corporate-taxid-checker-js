@@ -242,7 +242,7 @@ Returns `TaxIdValidationResult` (or `'Country code not found'` for unsupported c
 | `onlineStatus` | string | `valid` / `invalid` / `unavailable` / `not_supported` / `skipped` / `not_requested` |
 | `onlineDetails` | object? | `{ name, address, status }` from the registry, when available |
 | `onlineReason` | string? | Why a check was `invalid` / `unavailable` (e.g. `MS_UNAVAILABLE`, `TIMEOUT`) |
-| `validationLevel` | string | Highest tier that ran: `'format'`, `'checksum'`, or `'registry'` |
+| `validationLevel` | string | Highest completed tier: `'format'`, `'checksum'`, or `'registry'`. Reports `'registry'` only when the registry returns `'valid'` or `'invalid'`; if a lookup fails or times out (`'unavailable'`), it remains at the highest completed local level (`'checksum'` or `'format'`). Do not use this field to determine whether a registry request was attempted (check `onlineStatus` instead). |
 | `errorCode` | string? | Structured offline failure code (`COUNTRY_NOT_SUPPORTED`, `INVALID_INPUT`, `FORMAT_MISMATCH`, `CHECKSUM_MISMATCH`) |
 | `normalizedTaxId` | string? | Country-normalized value when `normalize: 'auto'` is enabled |
 | `formattedTaxId` | string? | Display-formatted value when `normalize: 'auto'` is enabled |
