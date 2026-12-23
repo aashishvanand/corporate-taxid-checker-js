@@ -131,7 +131,7 @@ const { checkOnline } = require('corporate-taxid-checker-js');
 await checkOnline('GR', 'EL094014201'); // { status: 'valid', provider: 'vies', details: { ... } }
 ```
 
-Caching and in-flight deduplication are **off by default** so no tax IDs or registry responses are retained in memory unless you opt in. `dedupe` is bypassed whenever an `AbortSignal` is supplied so one caller's abort cannot cancel another caller's request. Cache keys partition by registry, normalized tax ID, proxy `endpoint`, and hashed `endpointHeaders` / `abrGuid`.
+Caching and in-flight deduplication are **off by default** so no tax IDs or registry responses are retained in memory unless you opt in. `dedupe` is bypassed whenever an `AbortSignal` is supplied so one caller's abort cannot cancel another caller's request. Cache keys partition by registry, normalized tax ID, proxy `endpoint`, and hashed `endpointHeaders` / `abrGuid`. Lookups through a proxy `endpoint` are keyed by the exact ID sent, so differently formatted copies of one ID are cached separately.
 
 #### VIES Consultation Numbers (Audit Proof)
 
@@ -210,9 +210,9 @@ isCountrySupported('XX');                          // false
 getTaxIdInfo('IN');
 // [{ label, type, hasChecksum, hasOnlineCheck, pattern, onlineProvider, example?, displayFormat?, entityKind?, source?, notes? }, ...]
 
-normalizeTaxId('BR', '11.222.333/0001-81');        // '11222333000181'
+normalizeTaxId('BR', '11.222.333/0001-81');        // '11.222.333/0001-81' (canonical form the validator expects)
 formatTaxId('BR', '11222333000181');               // '11.222.333/0001-81'
-sanitize('  be 0417.497.106 ');                    // 'BE0417497106'
+const [clean, error] = sanitize('  be 0417.497.106 '); // ['BE0417497106', null]
 maskTaxId('BE0417497106', 4);                      // 'XXXXXXXX7106'
 ```
 
@@ -322,7 +322,7 @@ Formats a tax ID into its canonical human-readable display format for countries 
 
 #### `sanitize(input)`
 
-Strips whitespace and common formatting noise from user input before validation or display.
+Strips whitespace and common formatting noise from user input. Returns a `[value, errorOrNull]` tuple, so destructure it before passing the value to `validateTaxId`.
 
 #### `maskTaxId(taxId, visibleCount?, maskChar?)`
 
