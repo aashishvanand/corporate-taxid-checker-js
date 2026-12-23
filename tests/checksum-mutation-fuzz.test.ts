@@ -62,7 +62,7 @@ const MUTATION_CASES: Array<[string, string, string, number]> = [
     ['CO', 'co_nit', '213.123.432-1', 12],
     ['CY', 'cy_vat', 'CY10259033P', 10],
     ['CZ', 'cz_dic', 'CZ25123891', 9],
-    ['DE', 'de_stnr', '9198081508152', 12],
+    ['DE', 'de_stnr', '9143081508154', 12],
     ['DE', 'de_vat', 'DE136695976', 10],
     ['DK', 'dk_cvr', 'DK86397250', 9],
     ['DO', 'do_rnc', '101850043', 8],

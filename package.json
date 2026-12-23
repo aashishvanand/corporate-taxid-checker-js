@@ -92,7 +92,7 @@
     "url": "git+https://github.com/aashishvanand/corporate-taxid-checker-js.git"
   },
   "author": "Aashish Vivekanand",
-  "license": "GPL-3.0-or-later",
+  "license": "MIT",
   "bugs": {
     "url": "https://github.com/aashishvanand/corporate-taxid-checker-js/issues"
   },

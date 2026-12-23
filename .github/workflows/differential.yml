@@ -1,0 +1,34 @@
+name: Differential Tests (python-stdnum)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  differential:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Use Node.js 22.x
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+      with:
+        node-version: 22.x
+    - name: Set up Python
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: '3.12'
+    - run: npm ci
+    - run: npm run build:entries
+    - name: Install python-stdnum oracle (CI only)
+      run: python -m pip install --no-cache-dir "python-stdnum>=2.0,<3"
+    - name: Run differential checks
+      run: python scripts/differential-stdnum.py
