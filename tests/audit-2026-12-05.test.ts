@@ -75,9 +75,9 @@ describe('worker privacy gate', () => {
         expect(upstream).not.toHaveBeenCalled();
     });
 
-    test('a GB (non-XI) VAT number is not_supported', async () => {
+    test('a GB (non-XI) VAT number routes to HMRC and fails closed without a token', async () => {
         const res = await handle(post({ countryCode: 'GB', taxId: 'GB123456782' }), env);
-        expect(await res.json()).toEqual({ status: 'not_supported' });
+        expect(await res.json()).toEqual({ status: 'unavailable', provider: 'hmrc', reason: 'HMRC_TOKEN_NOT_CONFIGURED' });
         expect(upstream).not.toHaveBeenCalled();
     });
 
@@ -118,17 +118,17 @@ describe('per-entry online provider', () => {
         }
     });
 
-    test('GB VAT numbers stay offline-only', async () => {
+    test('GB VAT numbers require HMRC token and never hit VIES', async () => {
         const f = recordingFetch(() => jsonReply(VIES_VALID));
         const r = await validateTaxId('GB', 'GB123456782', { online: true, fetch: f.fetch });
-        expect(r).toMatchObject({ isValid: true, onlineCheckPresent: false, onlineStatus: 'not_supported' });
+        expect(r).toMatchObject({ isValid: true, onlineCheckPresent: true, onlineStatus: 'unavailable', onlineReason: 'HMRC_TOKEN_NOT_CONFIGURED' });
         expect(f.calls).toHaveLength(0);
     });
 
-    test('getTaxIdInfo reports the XI entry as online-capable', () => {
+    test('getTaxIdInfo reports both XI (VIES) and GB (HMRC) entries as online-capable', () => {
         const info = getTaxIdInfo('GB') as any[];
-        expect(info.find((t) => t.type === 'eu_vat').hasOnlineCheck).toBe(true);
-        expect(info.find((t) => t.type === 'gb_vat').hasOnlineCheck).toBe(false);
+        expect(info.find((t) => t.type === 'eu_vat')).toMatchObject({ hasOnlineCheck: true, onlineProvider: 'vies' });
+        expect(info.find((t) => t.type === 'gb_vat')).toMatchObject({ hasOnlineCheck: true, onlineProvider: 'hmrc' });
     });
 
     test('a personal ID with an endpoint configured is still not sent', async () => {

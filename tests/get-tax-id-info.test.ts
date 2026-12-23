@@ -26,7 +26,7 @@ describe('getTaxIdInfo enrichment and country/alias enumeration (#171)', () => {
 
         const gb = getTaxIdInfo('GB') as TaxIdTypeInfo[];
         expect(gb.find((t) => t.type === 'eu_vat')!.onlineProvider).toBe('vies');
-        expect(gb.find((t) => t.type === 'gb_vat')!.onlineProvider).toBeNull();
+        expect(gb.find((t) => t.type === 'gb_vat')!.onlineProvider).toBe('hmrc');
     });
 
     test('getSupportedCountries preserves default and supports includeAliases', () => {

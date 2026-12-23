@@ -9,7 +9,7 @@ Validate corporate tax identification numbers (TINs) across **155 countries** wi
 <!-- GENERATED:FEATURE_COUNTS:START -->
 - **155 countries** with regex format validation
 - **78 countries** with checksum verification (Luhn, MOD-97, ISO 7064, weighted sums, and more)
-- **29 countries** with online registry lookup (EU VIES incl. Northern Ireland `XI`, Australian ABN Lookup) — returns the registered company name/address
+- **32 countries** with online registry lookup (EU VIES incl. Northern Ireland `XI`, Australian ABN Lookup, UK HMRC, Norwegian Brønnøysund, Swiss/Liechtenstein UID register) — returns the registered company name/address where the registry provides it
 <!-- GENERATED:FEATURE_COUNTS:END -->
 - Works in Node.js and browsers (UMD and web-targeted ESM bundles)
 - **Sub-path entry points** — `./offline`, `./online`, and `./tools` for minimal bundles
@@ -62,7 +62,7 @@ console.log(result);
 //   matchedLabel: 'Indian Goods and Services Tax Identification Number (GSTIN)'
 // }
 
-// With online registry check (EU VIES / Australian ABN Lookup)
+// With online registry check (EU VIES here; see Online Checks for the other registries)
 const result2 = await validateTaxId('BE', 'BE0417497106', true);
 console.log(result2);
 // {
@@ -88,6 +88,9 @@ Online checks confirm that a number is actually **registered**, not just well-fo
 |---|---|---|
 | EU (27 member states + Northern Ireland `XI`) | [VIES](https://ec.europa.eu/taxation_customs/vies/) | No key needed. Returns name/address where the member state publishes them. |
 | Australia | [ABN Lookup](https://abr.business.gov.au/Tools/WebServices) | Needs a free GUID: pass `abrGuid` or set `ABR_GUID`. |
+| United Kingdom | [HMRC Check a UK VAT number v2](https://developer.service.hmrc.gov.uk/api-documentation/docs/api/service/vat-registered-companies-api) | Needs an OAuth access token: pass `hmrcAccessToken` or set `HMRC_ACCESS_TOKEN`. Pass your own VRN as `hmrcRequesterVrn` to get a `consultationNumber` (never cached or shared). |
+| Norway | [Brønnøysund Register Centre](https://data.brreg.no/enhetsregisteret/api/dokumentasjon/en/index.html) | No key needed. `valid` only when the organisation is in the VAT register (MVA). |
+| Switzerland, Liechtenstein | [UID register](https://www.uid.admin.ch/) | No key needed. CH numbers must be VAT-registered; LI UIDs only have to exist. No name/address. |
 
 `onlineStatus` tells you what happened:
 
@@ -113,6 +116,7 @@ await validateTaxId('DE', 'DE136695976', {
     timeoutMs: 10000,    // per request (capped at 60000)
     retries: 1,          // for transient VIES errors (MS_UNAVAILABLE, MS_MAX_CONCURRENT_REQ, ...)
     abrGuid: '...',      // Australian ABN Lookup GUID
+    hmrcAccessToken: '...',  // UK HMRC OAuth access token
     endpoint: undefined, // proxy URL — required in browsers, see below
     endpointHeaders: {}, // extra headers for the proxy (e.g. an auth token)
     dedupe: true,        // opt-in: share one in-flight request across identical concurrent lookups
@@ -131,7 +135,7 @@ const { checkOnline } = require('corporate-taxid-checker-js');
 await checkOnline('GR', 'EL094014201'); // { status: 'valid', provider: 'vies', details: { ... } }
 ```
 
-Caching and in-flight deduplication are **off by default** so no tax IDs or registry responses are retained in memory unless you opt in. `dedupe` is bypassed whenever an `AbortSignal` is supplied so one caller's abort cannot cancel another caller's request. Cache keys partition by registry, normalized tax ID, proxy `endpoint`, and hashed `endpointHeaders` / `abrGuid`. Lookups through a proxy `endpoint` are keyed by the exact ID sent, so differently formatted copies of one ID are cached separately.
+Caching and in-flight deduplication are **off by default** so no tax IDs or registry responses are retained in memory unless you opt in. `dedupe` is bypassed whenever an `AbortSignal` is supplied so one caller's abort cannot cancel another caller's request. Cache keys partition by registry, normalized tax ID, proxy `endpoint`, and hashed `endpointHeaders` / `abrGuid` / `hmrcAccessToken`. Lookups through a proxy `endpoint` are keyed by the exact ID sent, so differently formatted copies of one ID are cached separately.
 
 #### VIES Consultation Numbers (Audit Proof)
 
@@ -148,6 +152,27 @@ const res = await validateTaxId('BE', 'BE0417497106', {
 
 The Cloudflare Worker accepts and forwards `requesterCountryCode` and `requesterVatNumber`, skipping edge cache reads and writes (`X-Cache: BYPASS`).
 
+#### Custom Online Providers
+
+Pass `registry` to replace the built-in registries for one call. Nothing is registered globally, and a registry that has no provider for an ID is final: the result is `not_supported` and nothing is sent, even if `endpoint` is set.
+
+```javascript
+const { createOnlineProviderRegistry, createProxyProvider, viesProvider } = require('corporate-taxid-checker-js');
+
+const registry = createOnlineProviderRegistry([
+    viesProvider,
+    createProxyProvider({
+        id: 'my-jp-proxy',
+        endpoint: 'https://proxy.example/check',
+        supportedCountries: ['JP'],  // without an allowlist the provider refuses everything
+        supportedTypes: ['jp_cn'],
+    }),
+]);
+await validateTaxId('JP', '5835678256246', { online: true, registry });
+```
+
+A provider is any object with `id`, `supports(countryCode, matchedType)` and `check(countryCode, taxId, options)`. If two providers can share an `id` but answer differently, implement `cacheScope(options)` so their cached results stay separate. Your allowlist decides which ID types are sent, so list `supportedTypes` to keep personal IDs out.
+
 **Browsers:** VIES and ABN Lookup don't send CORS headers, so browsers can't call them directly. Deploy the Cloudflare Worker in [`worker/`](worker/) and pass its URL as `endpoint`:
 
 ```javascript
@@ -155,7 +180,7 @@ await validateTaxId('BE', 'BE0417497106', { online: true, endpoint: 'https://tax
 ```
 
 `endpoint` must be the final URL: redirects are refused (`onlineReason: 'PROXY_REDIRECT'`) so a 3xx can't
-re-send the tax ID and `endpointHeaders` to another origin. `validateTaxId`, `validateTaxIds` and the Worker only ever send ID types with a registry, with or
+re-send the tax ID and `endpointHeaders` to another origin. `validateTaxId`, `validateTaxIds` and the Worker only ever send ID types with a registry (or ones your custom provider explicitly supports), with or
 without an endpoint: personal IDs such as an Italian Codice Fiscale get `onlineStatus: 'not_supported'`.
 A direct `checkOnline` call skips that check, so pass it only IDs of a registry type (VAT numbers, ABNs).
 
@@ -238,7 +263,7 @@ const output = await executeTaxIdTool('validateTaxId', { countryCode: 'BE', taxI
 |---|---|---|---|
 | `countryCode` | string | required | ISO 3166-1 alpha-2 country code (case-insensitive) |
 | `taxId` | string | required | The tax ID to validate |
-| `options` | `boolean \| ValidateOptions` | `false` | `true` for an online registry lookup, or an options object (`online`, `strict`, `normalize`, `timeoutMs`, `retries`, `endpoint`, `endpointHeaders`, `abrGuid`, `fetch`, `signal`, `dedupe`, `cache`, `cacheTtlMs`) |
+| `options` | `boolean \| ValidateOptions` | `false` | `true` for an online registry lookup, or an options object (`online`, `strict`, `normalize`, `timeoutMs`, `retries`, `endpoint`, `endpointHeaders`, `abrGuid`, `hmrcAccessToken`, `hmrcRequesterVrn`, `registry`, `fetch`, `signal`, `dedupe`, `cache`, `cacheTtlMs`) |
 | `debug` | boolean | `false` | Enable debug logging to console |
 
 `countryCode` and `taxId` are trimmed and upper-cased before matching, and non-string or
@@ -293,6 +318,18 @@ Queries the registry directly, without regex/checksum. Never throws; returns `{ 
 
 Creates an opt-in bounded in-memory TTL cache implementing `OnlineCache` (`{ maxEntries? }`). Pass it as `cache` in `checkOnline` / `validateTaxId` options. Also exported from `corporate-taxid-checker-js/online`.
 
+#### `createOnlineProviderRegistry(providers?)`
+
+Returns an isolated `OnlineProviderRegistry` to pass as `registry`. The first provider whose `supports()` returns true is used. Also exported from `corporate-taxid-checker-js/online`.
+
+#### `createProxyProvider(config)`
+
+Wraps a proxy endpoint as a provider: `{ id?, endpoint, headers?, supportedCountries?, supportedTypes? }`. At least one allowlist is required for it to accept any lookup.
+
+#### Built-in providers
+
+`viesProvider`, `abrProvider`, `hmrcProvider`, `brregProvider` and `swissUidProvider` can be reused in a custom registry; `defaultProviderRegistry` contains all five.
+
 #### `getSupportedCountries(options?)`
 
 Returns a sorted `string[]` of supported ISO 3166-1 alpha-2 country codes. Pass `{ includeAliases: true }` to include territory and registry aliases (`GF`, `EL`, `XI`, etc.).
@@ -337,7 +374,7 @@ Executes a tool defined in `taxIdTools` (`corporate-taxid-checker-js/tools`). Se
 
 1. **Regex Check** — Validates the TIN format against known patterns
 2. **Checksum Validation** — Verifies the TIN's check digit using the appropriate algorithm (based on [OECD guidelines](https://www.oecd.org/tax/automatic-exchange/crs-implementation-and-assistance/tax-identification-numbers/))
-3. **Online Registry Lookup** — Confirms the number is actually registered by querying the official registry (EU countries incl. Northern Ireland `XI` via VIES, Australia via ABN Lookup)
+3. **Online Registry Lookup** — Confirms the number is actually registered by querying the official registry (EU countries incl. Northern Ireland `XI` via VIES, Australia via ABN Lookup, UK via HMRC, Norway via Brønnøysund, Switzerland/Liechtenstein via the UID register)
 
 ## Supported Countries
 
@@ -373,7 +410,7 @@ BY | Belarus | Y | Y |
 BZ | Belize | Y | Y | 
 CA | Canada | Y | Y | 
 CD | Congo (DR) | Y |  | 
-CH | Switzerland | Y | Y | 
+CH | Switzerland | Y | Y | Y
 CI | Cote d'Ivoire | Y |  | 
 CL | Chile | Y | Y | 
 CM | Cameroon | Y |  | 
@@ -428,7 +465,7 @@ KW | Kuwait | Y |  |
 KZ | Kazakhstan | Y | Y | 
 LA | Laos | Y |  | 
 LB | Lebanon | Y |  | 
-LI | Liechtenstein | Y |  | 
+LI | Liechtenstein | Y |  | Y
 LK | Sri Lanka | Y |  | 
 LT | Lithuania | Y | Y | Y
 LU | Luxembourg | Y | Y | Y
@@ -452,7 +489,7 @@ NA | Namibia | Y |  |
 NG | Nigeria | Y |  | 
 NI | Nicaragua | Y |  | 
 NL | Netherlands | Y | Y | Y
-NO | Norway | Y | Y | 
+NO | Norway | Y | Y | Y
 NP | Nepal | Y |  | 
 NZ | New Zealand | Y | Y | 
 OM | Oman | Y |  | 
@@ -500,7 +537,7 @@ ZA | South Africa | Y | Y |
 ZM | Zambia | Y |  | 
 ZW | Zimbabwe | Y |  | 
 
-*`GB` online lookup applies to Northern Ireland (`XI…`) VAT numbers via EU VIES.
+*`GB` online lookup uses HMRC (needs an access token); Northern Ireland (`XI…`) VAT numbers use EU VIES.
 <!-- GENERATED:COUNTRIES_TABLE:END -->
 
 ## v3.0.0 Breaking Changes

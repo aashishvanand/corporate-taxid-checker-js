@@ -1,17 +1,17 @@
 # Online-check proxy Worker
 
-Browsers can't call VIES or ABN Lookup directly (neither sends CORS headers). This Cloudflare
+Browsers can't call registries such as VIES or ABN Lookup directly (they don't send CORS headers). This Cloudflare
 Worker sits in between for the demo site. It reuses `src/online.ts` from the library, so the
 Worker and the npm package always use the same registry logic.
 
 ```
-browser ──POST /check {countryCode, taxId}──▶ Worker ──▶ VIES / ABN Lookup
+browser ──POST /check {countryCode, taxId}──▶ Worker ──▶ VIES / ABN Lookup / HMRC / Brønnøysund / Swiss UID
         ◀── { status, provider, details } ───        (edge-cached)
 ```
 
 What keeps it safe and cheap:
 
-- **Not an open proxy:** it accepts only `{ countryCode, taxId }` with a strict character set, runs the full local validation (regex **and** check digit) first, and only calls the fixed registry URLs.
+- **Not an open proxy:** it accepts only `{ countryCode, taxId }` (plus an optional requester VAT/VRN) with a strict character set, runs the full local validation (regex **and** check digit) first, and only calls the fixed registry URLs.
 - **Only registry IDs leave the Worker:** the *matched* ID type must have a registry. A valid personal ID (IT Codice Fiscale, SE personnummer, AU TFN, …) gets `not_supported` and is never sent to VIES or ABN Lookup. Northern Ireland VAT numbers (`XI…`, sent as `XI` or `GB`) go to VIES as `XI`.
 - **JSON only:** requests must have `Content-Type: application/json` (415 otherwise), so a third-party page can't trigger lookups with a CORS-simple `text/plain` form POST.
 - **CORS allowlist:** only origins in `ALLOWED_ORIGINS` can read responses from a browser.
@@ -26,6 +26,7 @@ cd worker
 npm install
 # set ALLOWED_ORIGINS in wrangler.jsonc to your demo's origin(s)
 npx wrangler secret put ABR_GUID    # optional, enables Australian ABN checks
+npx wrangler secret put HMRC_ACCESS_TOKEN  # optional, enables UK VAT checks; HMRC tokens expire, so refresh it
 npx wrangler secret put API_TOKEN   # optional, requires Authorization/X-API-Token
 npx wrangler deploy
 ```

@@ -30,6 +30,10 @@
 - **Bulk ergonomics and streaming:** `validateTaxIds` preserves caller metadata and returns structured item `error` objects; added `summarizeBulkResults()` and async iterator `validateTaxIdsStream()` ([#189](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/189)).
 - **Sub-path entry points and web-targeted browser ESM:** added `./offline` (zero-network, decoupled via `src/providers-meta.ts`), `./online`, and web-targeted browser ESM bundles ([#190](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/190)).
 
+- **UK, Norwegian, Swiss and Liechtenstein online checks** through HMRC (needs `hmrcAccessToken`), Brønnøysund and the Swiss UID register ([#188](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/188)). With `online: true`, `gb_vat`, `no_mva`, `ch_vat` and `li_uid` are now sent to these registries instead of returning `not_supported`.
+- **Custom online providers:** `OnlineProvider`, `createOnlineProviderRegistry()` and `createProxyProvider()` with explicit country/type allowlists and no global state ([#188](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/188)).
+- **VIES consultation numbers:** `requesterCountryCode` / `requesterVatNumber` return a `consultationNumber` for audit proof ([#201](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/201)).
+
 ### Bug fixes
 
 - **One failing bulk item no longer rejects the whole batch**; it gets `result: 'Validation failed'`.

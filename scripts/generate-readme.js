@@ -32,7 +32,7 @@ const heroBlock = [
 const featuresBlock = [
     `- **${totalCountries} countries** with regex format validation`,
     `- **${checksumCountries} countries** with checksum verification (Luhn, MOD-97, ISO 7064, weighted sums, and more)`,
-    `- **${onlineCountries} countries** with online registry lookup (EU VIES incl. Northern Ireland \`XI\`, Australian ABN Lookup) — returns the registered company name/address`,
+    `- **${onlineCountries} countries** with online registry lookup (EU VIES incl. Northern Ireland \`XI\`, Australian ABN Lookup, UK HMRC, Norwegian Brønnøysund, Swiss/Liechtenstein UID register) — returns the registered company name/address where the registry provides it`,
 ].join('\n');
 
 const tableRows = [
@@ -56,7 +56,7 @@ for (const country of sortedCountries) {
 
 tableRows.push(
     '',
-    '*`GB` online lookup applies to Northern Ireland (`XI…`) VAT numbers via EU VIES.'
+    '*`GB` online lookup uses HMRC (needs an access token); Northern Ireland (`XI…`) VAT numbers use EU VIES.'
 );
 
 const tableBlock = tableRows.join('\n');

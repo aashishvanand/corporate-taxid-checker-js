@@ -28,22 +28,43 @@ export type OnlineStatus = 'valid' | 'invalid' | 'unavailable' | 'not_supported'
 export interface OnlineDetails {
     name?: string;
     address?: string;
-    /** Registry-specific status text (e.g. ABR "Active" / "Cancelled") */
+    /** Registry-specific status text (e.g. ABR "Active" / "Cancelled", Swiss UID VAT status) */
     status?: string;
-    /** VIES consultation number (`requestIdentifier`) returned when requester VAT is supplied */
+    /** Consultation number returned when the requester's VAT/VRN is supplied (VIES `requestIdentifier`, HMRC) */
     consultationNumber?: string;
-    /** Timestamp returned by the registry for the consultation (`requestDate`) */
+    /** Timestamp returned by the registry for the consultation */
     requestDate?: string;
 }
 
 /** Result of {@link checkOnline}. */
 export interface OnlineCheckResult {
     status: OnlineStatus;
-    /** Which registry answered (e.g. "vies", "abr") */
+    /** Which registry answered (e.g. "vies", "abr", "hmrc", "brreg", "swiss_uid") */
     provider?: string;
     details?: OnlineDetails;
     /** Machine-readable reason for `unavailable` / `invalid` (e.g. "MS_UNAVAILABLE", "TIMEOUT") */
     reason?: string;
+}
+
+/** Explicit contract implemented by built-in and custom online registries. */
+export interface OnlineProvider {
+    readonly id: string;
+    /** Whether this provider handles the given country (and optional matched entry type). */
+    supports(countryCode: string, matchedType?: string): boolean;
+    /**
+     * Optional discriminator for cache/dedupe keys. Providers that can share an `id` but give
+     * different answers (another endpoint, tenant, ...) must return different scopes. It is
+     * hashed before use, so it may contain secrets.
+     */
+    cacheScope?(options: OnlineCheckOptions): string;
+    /** Executes a single lookup attempt (retries are handled by `checkOnline`). */
+    check(countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult>;
+}
+
+/** Isolated collection of online providers (no global mutable state). */
+export interface OnlineProviderRegistry {
+    readonly providers: readonly OnlineProvider[];
+    resolve(countryCode: string, matchedType?: string): OnlineProvider | null;
 }
 
 /**
@@ -80,6 +101,14 @@ export interface OnlineCheckOptions {
     signal?: AbortSignal;
     /** ABN Lookup GUID for Australian checks. Falls back to the ABR_GUID environment variable. */
     abrGuid?: string;
+    /** OAuth bearer access token for UK HMRC Check a UK VAT number API v2. Falls back to HMRC_ACCESS_TOKEN. */
+    hmrcAccessToken?: string;
+    /** Optional requester UK VRN so HMRC returns a `consultationNumber` (bypasses cache/dedupe). */
+    hmrcRequesterVrn?: string;
+    /** Isolated custom provider registry. Defaults to built-in registries (VIES, ABR, HMRC, Brønnøysund, Swiss UID). */
+    registry?: OnlineProviderRegistry;
+    /** Optional matched entry type passed to a custom registry's `supports()` check. */
+    matchedType?: string;
     /**
      * Requester's EU/VIES member state code (e.g. `"DE"`, `"EL"`, `"XI"`). Must be paired with
      * `requesterVatNumber` so VIES returns a consultation number (`requestIdentifier`) for audit proof.
@@ -114,6 +143,9 @@ export { getOnlineProvider };
 
 const VIES_URL = 'https://ec.europa.eu/taxation_customs/vies/rest-api/check-vat-number';
 const ABR_URL = 'https://abr.business.gov.au/json/AbnDetails.aspx';
+const HMRC_URL = 'https://api.service.hmrc.gov.uk/organisations/vat/check-vat-number/lookup';
+const BRREG_URL = 'https://data.brreg.no/enhetsregisteret/api/enheter';
+const SWISS_UID_URL = 'https://www.uid-wse.admin.ch/V5.0/PublicServices.svc';
 
 const DEFAULT_TIMEOUT_MS = 10000;
 /** Upper bound for `timeoutMs`, so a bulk-worker slot cannot be held indefinitely. */
@@ -422,6 +454,182 @@ async function checkAbr(taxId: string, opts: OnlineCheckOptions): Promise<Online
 
 const PROXY_STATUSES = new Set<OnlineStatus>(['valid', 'invalid', 'unavailable', 'not_supported']);
 
+function normalizeHmrcVrn(taxId: string): string {
+    return taxId.toUpperCase().replace(/[\s./-]/g, '').replace(/^GB/, '');
+}
+
+async function checkHmrc(taxId: string, opts: OnlineCheckOptions): Promise<AttemptResult> {
+    const token = opts.hmrcAccessToken
+        || (typeof process !== 'undefined' && process.env ? process.env.HMRC_ACCESS_TOKEN : undefined);
+    if (!token) return { status: 'unavailable', provider: 'hmrc', reason: 'HMRC_TOKEN_NOT_CONFIGURED' };
+
+    const vrn = normalizeHmrcVrn(taxId);
+    if (!/^\d{9}(\d{3})?$/.test(vrn)) return { status: 'invalid', provider: 'hmrc', reason: 'INVALID_INPUT' };
+
+    let url = `${HMRC_URL}/${encodeURIComponent(vrn)}`;
+    if (opts.hmrcRequesterVrn !== undefined) {
+        const reqVrn = typeof opts.hmrcRequesterVrn === 'string' ? normalizeHmrcVrn(opts.hmrcRequesterVrn) : '';
+        if (!/^\d{9}(\d{3})?$/.test(reqVrn)) {
+            return { status: 'invalid', provider: 'hmrc', reason: 'INVALID_REQUESTER_VRN' };
+        }
+        url += `/${encodeURIComponent(reqVrn)}`;
+    }
+
+    return withTimeout(url, {
+        method: 'GET',
+        headers: {
+            Accept: 'application/vnd.hmrc.2.0+json',
+            Authorization: `Bearer ${token}`,
+        },
+        redirect: 'error',
+    }, opts, async (res) => {
+        if (res.status === 404) return { status: 'invalid', provider: 'hmrc', reason: 'NOT_REGISTERED' };
+        if (res.status === 400) return { status: 'invalid', provider: 'hmrc', reason: 'INVALID_INPUT' };
+        if (res.status === 401 || res.status === 403) return { status: 'unavailable', provider: 'hmrc', reason: 'HMRC_UNAUTHORIZED' };
+        if (!res.ok) return withRetryAfter({ status: 'unavailable', provider: 'hmrc', reason: `HTTP_${res.status}` }, res.headers.get('retry-after'));
+
+        let body: any;
+        try {
+            body = await readLimitedJson(res);
+        } catch (err) {
+            if (isSyntaxError(err)) return { status: 'unavailable', provider: 'hmrc', reason: 'UNEXPECTED_RESPONSE' };
+            throw err;
+        }
+        if (!body?.target || typeof body.target !== 'object') {
+            return { status: 'unavailable', provider: 'hmrc', reason: 'UNEXPECTED_RESPONSE' };
+        }
+        const addrObj = body.target.address && typeof body.target.address === 'object' ? body.target.address : null;
+        const addrParts = addrObj
+            ? [addrObj.line1, addrObj.line2, addrObj.line3, addrObj.line4, addrObj.postcode, addrObj.countryCode]
+                .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            : [];
+        const details: OnlineDetails = {};
+        const name = cleanField(body.target.name);
+        const address = cleanField(addrParts.join(', '));
+        const consultationNumber = cleanField(body.consultationNumber);
+        const requestDate = cleanField(body.processingDate);
+        if (name) details.name = name;
+        if (address) details.address = address;
+        if (consultationNumber) details.consultationNumber = consultationNumber;
+        if (requestDate) details.requestDate = requestDate;
+        return {
+            status: 'valid',
+            provider: 'hmrc',
+            ...(Object.keys(details).length > 0 ? { details } : {}),
+        };
+    });
+}
+
+function normalizeBrregOrgnr(taxId: string): string {
+    return taxId.toUpperCase().replace(/[\s./-]/g, '').replace(/^NO/, '').replace(/MVA$/, '');
+}
+
+async function checkBrreg(taxId: string, opts: OnlineCheckOptions): Promise<AttemptResult> {
+    const orgnr = normalizeBrregOrgnr(taxId);
+    if (!/^\d{9}$/.test(orgnr)) return { status: 'invalid', provider: 'brreg', reason: 'INVALID_INPUT' };
+
+    return withTimeout(`${BRREG_URL}/${encodeURIComponent(orgnr)}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        redirect: 'error',
+    }, opts, async (res) => {
+        if (res.status === 404) return { status: 'invalid', provider: 'brreg', reason: 'NOT_FOUND' };
+        if (res.status === 400) return { status: 'invalid', provider: 'brreg', reason: 'INVALID_INPUT' };
+        if (!res.ok) return withRetryAfter({ status: 'unavailable', provider: 'brreg', reason: `HTTP_${res.status}` }, res.headers.get('retry-after'));
+
+        let body: any;
+        try {
+            body = await readLimitedJson(res);
+        } catch (err) {
+            if (isSyntaxError(err)) return { status: 'unavailable', provider: 'brreg', reason: 'UNEXPECTED_RESPONSE' };
+            throw err;
+        }
+        if (!body || typeof body !== 'object') {
+            return { status: 'unavailable', provider: 'brreg', reason: 'UNEXPECTED_RESPONSE' };
+        }
+        const addrObj = body.forretningsadresse || body.postadresse;
+        const addrParts = addrObj && typeof addrObj === 'object'
+            ? [
+                ...(Array.isArray(addrObj.adresse) ? addrObj.adresse : []),
+                [addrObj.postnummer, addrObj.poststed].filter(Boolean).join(' '),
+                addrObj.land,
+            ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            : [];
+        const details: OnlineDetails = {};
+        const name = cleanField(body.navn);
+        const address = cleanField(addrParts.join(', '));
+        if (name) details.name = name;
+        if (address) details.address = address;
+
+        if (body.slettedato || body.konkurs === true) {
+            details.status = body.konkurs === true ? 'Bankrupt' : 'Deleted';
+            return { status: 'invalid', provider: 'brreg', details, reason: 'NOT_ACTIVE' };
+        }
+        if (body.registrertIMvaregisteret === true) {
+            details.status = 'MVA Registered';
+            return { status: 'valid', provider: 'brreg', details };
+        }
+        if (body.registrertIMvaregisteret === false) {
+            details.status = 'Not MVA Registered';
+            return { status: 'invalid', provider: 'brreg', details, reason: 'NOT_MVA_REGISTERED' };
+        }
+        return { status: 'unavailable', provider: 'brreg', reason: 'UNEXPECTED_RESPONSE' };
+    });
+}
+
+function normalizeSwissUid(taxId: string): string {
+    return taxId.toUpperCase().replace(/[\s./-]/g, '').replace(/(MWST|TVA|IVA|TPV)$/, '');
+}
+
+/**
+ * CH entries are VAT numbers (`ValidateVatNumber`). The LI entry (`li_uid`) is a plain UID, which
+ * companies without a VAT registration also hold, so it only has to exist (`ValidateUID`).
+ */
+async function checkSwissUid(countryCode: string, taxId: string, opts: OnlineCheckOptions): Promise<AttemptResult> {
+    const uid = normalizeSwissUid(taxId);
+    // Strict allowlist before interpolating into SOAP XML prevents any XML injection.
+    if (!/^CHE\d{9}$/.test(uid)) return { status: 'invalid', provider: 'swiss_uid', reason: 'INVALID_INPUT' };
+
+    const vatCheck = countryCode.trim().toUpperCase() !== 'LI';
+    const operation = vatCheck ? 'ValidateVatNumber' : 'ValidateUID';
+    const param = vatCheck ? 'vatNumber' : 'uid';
+    const soapBody = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:uid="http://www.uid.admin.ch/xmlns/uid-wse">',
+        '<soapenv:Header/>',
+        '<soapenv:Body>',
+        `<uid:${operation}><uid:${param}>${uid}</uid:${param}></uid:${operation}>`,
+        '</soapenv:Body>',
+        '</soapenv:Envelope>',
+    ].join('');
+
+    return withTimeout(SWISS_UID_URL, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'text/xml; charset=utf-8',
+            SOAPAction: `"http://www.uid.admin.ch/xmlns/uid-wse/IPublicServices/${operation}"`,
+        },
+        body: soapBody,
+        redirect: 'error',
+    }, opts, async (res) => {
+        if (!res.ok) return withRetryAfter({ status: 'unavailable', provider: 'swiss_uid', reason: `HTTP_${res.status}` }, res.headers.get('retry-after'));
+        const xml = await readLimitedText(res);
+        if (/Request_limit_exceeded/i.test(xml)) {
+            return { status: 'unavailable', provider: 'swiss_uid', reason: 'RATE_LIMITED' };
+        }
+        const match = xml.match(vatCheck
+            ? /<(?:[A-Za-z0-9_-]+:)?ValidateVatNumberResult>\s*(true|false)\s*</i
+            : /<(?:[A-Za-z0-9_-]+:)?ValidateUIDResult>\s*(true|false)\s*</i);
+        if (!match) {
+            return { status: 'unavailable', provider: 'swiss_uid', reason: 'UNEXPECTED_RESPONSE' };
+        }
+        if (match[1].toLowerCase() === 'true') {
+            return { status: 'valid', provider: 'swiss_uid', details: { status: 'Active' } };
+        }
+        return { status: 'invalid', provider: 'swiss_uid', details: { status: 'Inactive' }, reason: vatCheck ? 'NOT_VAT_REGISTERED' : 'NOT_REGISTERED' };
+    });
+}
+
 /**
  * Validates a proxy's JSON reply instead of trusting it.
  *
@@ -475,7 +683,14 @@ async function checkViaEndpoint(countryCode: string, taxId: string, opts: Online
             payload.requesterVatNumber = requester.vatNumber;
         }
     }
-    return withTimeout(opts.endpoint as string, {
+    if (opts.hmrcRequesterVrn !== undefined && getOnlineProvider(countryCode) === 'hmrc') {
+        const requesterVrn = typeof opts.hmrcRequesterVrn === 'string' ? normalizeHmrcVrn(opts.hmrcRequesterVrn) : '';
+        if (!/^\d{9}(\d{3})?$/.test(requesterVrn)) {
+            return { status: 'invalid', provider: 'hmrc', reason: 'INVALID_REQUESTER_VRN' };
+        }
+        payload.hmrcRequesterVrn = requesterVrn;
+    }
+    return withTimeout<OnlineCheckResult>(opts.endpoint as string, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
@@ -495,6 +710,8 @@ async function checkViaEndpoint(countryCode: string, taxId: string, opts: Online
             throw err;
         }
         return sanitizeProxyResponse(body);
+    }).catch((err: unknown) => {
+        throw isRedirectRejection(err) ? new RedirectError('redirect') : err;
     });
 }
 
@@ -519,7 +736,7 @@ function isTransient(result: OnlineCheckResult): boolean {
     const reason = result.reason;
     if (reason === undefined) return true;
     if (typeof reason !== 'string') return false;
-    return reason === 'TIMEOUT' || reason === 'NETWORK_ERROR'
+    return reason === 'TIMEOUT' || reason === 'NETWORK_ERROR' || reason === 'RATE_LIMITED'
         || VIES_TRANSIENT.has(reason) || /^(PROXY_)?HTTP_(429|5\d\d)$/.test(reason);
 }
 
@@ -535,6 +752,136 @@ function retryDelay(attempt: number, retryAfterMs: number | undefined): number {
     if (retryAfterMs !== undefined) return retryAfterMs;
     const backoff = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (attempt - 1));
     return Math.round(backoff * (0.5 + Math.random() * 0.5));
+}
+
+/** Built-in EU VIES provider. */
+export const viesProvider: OnlineProvider = {
+    id: 'vies',
+    supports(countryCode: string): boolean {
+        return typeof countryCode === 'string' && !!VIES_COUNTRIES[countryCode.trim().toUpperCase()];
+    },
+    check(countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult> {
+        return checkVies(countryCode, taxId, options);
+    },
+};
+
+/** Built-in Australian Business Register (ABN Lookup) provider. */
+export const abrProvider: OnlineProvider = {
+    id: 'abr',
+    supports(countryCode: string): boolean {
+        return typeof countryCode === 'string' && countryCode.trim().toUpperCase() === 'AU';
+    },
+    check(_countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult> {
+        return checkAbr(taxId, options);
+    },
+};
+
+/** Built-in UK HMRC Check a UK VAT number API v2 provider (requires caller OAuth token). */
+export const hmrcProvider: OnlineProvider = {
+    id: 'hmrc',
+    supports(countryCode: string, matchedType?: string): boolean {
+        if (typeof countryCode !== 'string') return false;
+        const code = countryCode.trim().toUpperCase();
+        return code === 'GB' && (!matchedType || matchedType === 'gb_vat');
+    },
+    check(_countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult> {
+        return checkHmrc(taxId, options);
+    },
+};
+
+/** Built-in Norway Brønnøysund Enhetsregisteret open API provider (verifies MVA flag). */
+export const brregProvider: OnlineProvider = {
+    id: 'brreg',
+    supports(countryCode: string, matchedType?: string): boolean {
+        if (typeof countryCode !== 'string') return false;
+        const code = countryCode.trim().toUpperCase();
+        return code === 'NO' && (!matchedType || matchedType === 'no_mva');
+    },
+    check(_countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult> {
+        return checkBrreg(taxId, options);
+    },
+};
+
+/** Built-in Swiss/Liechtenstein UID register public SOAP web service (V5.0) provider. */
+export const swissUidProvider: OnlineProvider = {
+    id: 'swiss_uid',
+    supports(countryCode: string, matchedType?: string): boolean {
+        if (typeof countryCode !== 'string') return false;
+        const code = countryCode.trim().toUpperCase();
+        if (code === 'CH') return !matchedType || matchedType === 'ch_vat';
+        if (code === 'LI') return !matchedType || matchedType === 'li_uid';
+        return false;
+    },
+    check(countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult> {
+        return checkSwissUid(countryCode, taxId, options);
+    },
+};
+
+/** Creates an isolated provider registry without modifying any global state. */
+export function createOnlineProviderRegistry(
+    providers: readonly OnlineProvider[] = []
+): OnlineProviderRegistry {
+    const list = Object.freeze(providers.slice());
+    return {
+        providers: list,
+        resolve(countryCode: string, matchedType?: string): OnlineProvider | null {
+            if (typeof countryCode !== 'string' || countryCode.length > 8) return null;
+            const code = countryCode.trim().toUpperCase();
+            if (!/^[A-Z]{2}$/.test(code)) return null;
+            for (let i = 0; i < list.length; i++) {
+                if (list[i].supports(code, matchedType)) return list[i];
+            }
+            return null;
+        },
+    };
+}
+
+/** Safe default registry containing VIES, ABR, HMRC, Brønnøysund, and Swiss UID. */
+export const defaultProviderRegistry: OnlineProviderRegistry = createOnlineProviderRegistry([
+    viesProvider,
+    abrProvider,
+    hmrcProvider,
+    brregProvider,
+    swissUidProvider,
+]);
+
+/**
+ * Helper to wrap a proxy endpoint as an {@link OnlineProvider} with explicit
+ * country/type allowlists so personal IDs are never forwarded unintentionally.
+ */
+export function createProxyProvider(config: {
+    id?: string;
+    endpoint: string;
+    headers?: Record<string, string>;
+    supportedCountries?: readonly string[];
+    supportedTypes?: readonly string[];
+}): OnlineProvider {
+    const id = cleanCode(config.id) ?? 'proxy';
+    const allowedCountries = config.supportedCountries
+        ? new Set(config.supportedCountries.map((c) => c.trim().toUpperCase()))
+        : null;
+    const allowedTypes = config.supportedTypes
+        ? new Set(config.supportedTypes)
+        : null;
+    return {
+        id,
+        supports(countryCode: string, matchedType?: string): boolean {
+            const code = countryCode.trim().toUpperCase();
+            if (allowedCountries && !allowedCountries.has(code)) return false;
+            if (allowedTypes && (!matchedType || !allowedTypes.has(matchedType))) return false;
+            return allowedCountries !== null || allowedTypes !== null;
+        },
+        cacheScope(): string {
+            return JSON.stringify([config.endpoint, canonicalHeaders(config.headers)]);
+        },
+        check(countryCode: string, taxId: string, options: OnlineCheckOptions): Promise<AttemptResult> {
+            return checkViaEndpoint(countryCode, taxId, {
+                ...options,
+                endpoint: config.endpoint,
+                endpointHeaders: { ...config.headers, ...options.endpointHeaders },
+            });
+        },
+    };
 }
 
 const DEFAULT_CACHE_TTL_VALID_MS = 24 * 60 * 60 * 1000;
@@ -601,33 +948,62 @@ function digestScope(raw: string): string {
     return [h1, h2, h3, h4].map((h) => (h >>> 0).toString(16).padStart(8, '0')).join('');
 }
 
+/** Order- and case-insensitive serialization of request headers. */
+function canonicalHeaders(headers: Record<string, string> | undefined): string {
+    return JSON.stringify(
+        Object.entries(headers ?? {})
+            .map(([k, v]) => [k.toLowerCase(), String(v)] as const)
+            .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+    );
+}
+
 /** Canonical cache/dedupe key scoped by provider/endpoint and hashed credentials. */
 function onlineCacheKey(
     code: string,
     taxId: string,
-    provider: 'vies' | 'abr' | null,
+    selectedProvider: OnlineProvider | null,
     options: OnlineCheckOptions
 ): string {
-    const { endpoint, endpointHeaders, abrGuid } = options;
-    if (endpoint) {
+    const { endpoint, endpointHeaders, abrGuid, registry, matchedType } = options;
+    if (registry && selectedProvider && !defaultProviderRegistry.providers.includes(selectedProvider)) {
+        const typePart = matchedType ? `:${matchedType}` : '';
+        const scope = digestScope(JSON.stringify([
+            selectedProvider.cacheScope?.(options) ?? '',
+            endpoint ?? '',
+            canonicalHeaders(endpointHeaders),
+            abrGuid ?? '',
+            options.hmrcAccessToken ?? '',
+        ]));
+        return `custom:${selectedProvider.id}:${scope}${typePart}:${code}:${taxId}`;
+    }
+    if (endpoint && !selectedProvider) {
         const headerScope = endpointHeaders && Object.keys(endpointHeaders).length > 0
-            ? `:${digestScope(JSON.stringify(
-                Object.entries(endpointHeaders)
-                    .map(([k, v]) => [k.toLowerCase(), String(v)] as const)
-                    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
-            ))}`
+            ? `:${digestScope(canonicalHeaders(endpointHeaders))}`
             : '';
         // Use the exact taxId sent in the outgoing JSON payload so differently formatted inputs stay distinct.
         return `proxy:${endpoint}${headerScope}:${code}:${taxId}`;
     }
-    if (provider === 'vies') {
+    const providerId = selectedProvider?.id;
+    if (providerId === 'vies') {
         return `vies:${VIES_COUNTRIES[code] ?? code}:${normalizeForVies(code, taxId)}`;
     }
-    if (provider === 'abr') {
+    if (providerId === 'abr') {
         const effectiveGuid = abrGuid
             || (typeof process !== 'undefined' && process.env ? process.env.ABR_GUID : undefined);
         const guidScope = effectiveGuid ? `:${digestScope(effectiveGuid)}` : '';
         return `abr${guidScope}:${code}:${taxId.replace(/\D/g, '')}`;
+    }
+    if (providerId === 'hmrc') {
+        const effectiveToken = options.hmrcAccessToken
+            || (typeof process !== 'undefined' && process.env ? process.env.HMRC_ACCESS_TOKEN : undefined);
+        const tokenScope = effectiveToken ? `:${digestScope(effectiveToken)}` : '';
+        return `hmrc${tokenScope}:${code}:${normalizeHmrcVrn(taxId)}`;
+    }
+    if (providerId === 'brreg') {
+        return `brreg:${code}:${normalizeBrregOrgnr(taxId)}`;
+    }
+    if (providerId === 'swiss_uid') {
+        return `swiss_uid:${code}:${normalizeSwissUid(taxId)}`;
     }
     return `${code}:${taxId.trim().toUpperCase().replace(/[\s./-]/g, '')}`;
 }
@@ -658,30 +1034,45 @@ function getInFlightMap(fetchFn: typeof fetch | undefined): Map<string, Promise<
 async function executeOnlineLookup(
     code: string,
     taxId: string,
-    provider: 'vies' | 'abr' | null,
+    selectedProvider: OnlineProvider | null,
+    providerId: string | undefined,
     options: OnlineCheckOptions
 ): Promise<OnlineCheckResult> {
     const retries = resolveRetries(options.retries);
-    let last: AttemptResult = { status: 'unavailable', provider: provider || undefined };
+    let last: AttemptResult = { status: 'unavailable', provider: providerId };
     let retryAfterMs: number | undefined;
 
     for (let attempt = 0; attempt <= retries; attempt++) {
         if (attempt > 0) {
             await sleep(retryDelay(attempt, retryAfterMs), options.signal);
-            if (options.signal?.aborted) return { status: 'unavailable', provider: provider || undefined, reason: 'ABORTED' };
+            if (options.signal?.aborted) return { status: 'unavailable', provider: providerId, reason: 'ABORTED' };
         }
         retryAfterMs = undefined;
         try {
-            if (options.endpoint) last = await checkViaEndpoint(code, taxId, options);
-            else if (provider === 'vies') last = await checkVies(code, taxId, options);
-            else last = await checkAbr(taxId, options);
+            if (selectedProvider) {
+                const raw = await selectedProvider.check(code, taxId, options);
+                if (options.registry) {
+                    const sanitized: AttemptResult = {
+                        ...sanitizeProxyResponse(raw),
+                        provider: cleanCode(raw?.provider) ?? selectedProvider.id,
+                    };
+                    if (typeof raw?.retryAfterMs === 'number' && Number.isFinite(raw.retryAfterMs) && raw.retryAfterMs >= 0) {
+                        sanitized.retryAfterMs = Math.min(raw.retryAfterMs, RETRY_MAX_MS);
+                    }
+                    last = sanitized;
+                } else {
+                    last = raw;
+                }
+            } else {
+                last = await checkViaEndpoint(code, taxId, options);
+            }
         } catch (err) {
-            if (options.signal?.aborted) return { status: 'unavailable', provider: provider || undefined, reason: 'ABORTED' };
+            if (options.signal?.aborted) return { status: 'unavailable', provider: providerId, reason: 'ABORTED' };
             const reason = err instanceof TimeoutError ? 'TIMEOUT'
                 : err instanceof ResponseTooLargeError ? 'RESPONSE_TOO_LARGE'
-                : err instanceof RedirectError || (options.endpoint && isRedirectRejection(err)) ? 'PROXY_REDIRECT'
+                : err instanceof RedirectError ? 'PROXY_REDIRECT'
                 : 'NETWORK_ERROR';
-            last = { status: 'unavailable', provider: provider || undefined, reason };
+            last = { status: 'unavailable', provider: providerId, reason };
         }
         retryAfterMs = last.retryAfterMs;
         if (!isTransient(last)) break;
@@ -712,21 +1103,38 @@ export async function checkOnline(
     if (!options || typeof options !== 'object') options = {};
     const code = countryCode.trim().toUpperCase();
     if (!/^[A-Z]{2}$/.test(code)) return { status: 'not_supported' };
-    const provider = getOnlineProvider(code);
-    if (!provider && !options.endpoint) return { status: 'not_supported' };
-
     const snapshot: OnlineCheckOptions = {
         ...options,
         endpointHeaders: options.endpointHeaders ? { ...options.endpointHeaders } : undefined,
     };
-    const hasRequester = hasRequesterOption(snapshot);
+    let selectedProvider: OnlineProvider | null = null;
+    if (snapshot.registry || !snapshot.endpoint) {
+        try {
+            selectedProvider = (snapshot.registry ?? defaultProviderRegistry).resolve(code, snapshot.matchedType);
+        } catch {
+            // Custom resolve()/supports() code must not break the "never throws" contract.
+            return { status: 'unavailable', reason: 'PROVIDER_ERROR' };
+        }
+        // An explicit registry that refuses the lookup is final: never fall back to `endpoint`.
+        if (!selectedProvider) return { status: 'not_supported' };
+    }
+    const providerId = selectedProvider?.id ?? getOnlineProvider(code) ?? undefined;
+
+    // Consultation numbers are per request, so those lookups are never cached or shared.
+    const hasRequester = hasRequesterOption(snapshot) || snapshot.hmrcRequesterVrn !== undefined;
     const useCache = !!snapshot.cache && !hasRequester;
     const useDedupe = snapshot.dedupe === true && !snapshot.signal && !hasRequester;
     if (!useCache && !useDedupe) {
-        return executeOnlineLookup(code, taxId, provider, snapshot);
+        return executeOnlineLookup(code, taxId, selectedProvider, providerId, snapshot);
     }
 
-    const key = onlineCacheKey(code, taxId, provider, snapshot);
+    let key: string;
+    try {
+        key = onlineCacheKey(code, taxId, selectedProvider, snapshot);
+    } catch {
+        // A throwing cacheScope() must not reject the lookup; without a safe key, do not share it.
+        return executeOnlineLookup(code, taxId, selectedProvider, providerId, snapshot);
+    }
     if (useCache && snapshot.cache) {
         try {
             const cached = await snapshot.cache.get(key);
@@ -746,7 +1154,7 @@ export async function checkOnline(
         if (existing) {
             result = await existing;
         } else {
-            const lookupPromise = executeOnlineLookup(code, taxId, provider, snapshot);
+            const lookupPromise = executeOnlineLookup(code, taxId, selectedProvider, providerId, snapshot);
             inFlightLookups.set(dedupeKey, lookupPromise);
             lookupPromise.finally(() => {
                 if (inFlightLookups.get(dedupeKey) === lookupPromise) {
@@ -759,7 +1167,7 @@ export async function checkOnline(
             result = await lookupPromise;
         }
     } else {
-        result = await executeOnlineLookup(code, taxId, provider, snapshot);
+        result = await executeOnlineLookup(code, taxId, selectedProvider, providerId, snapshot);
     }
 
     if (useCache && snapshot.cache) {

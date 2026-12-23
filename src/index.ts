@@ -1,15 +1,48 @@
 import { sanitize, maskTaxId } from './utils';
 import { normalizeTaxId, formatTaxId, formatNormalizedTaxId } from './format';
-import { checkOnline, createMemoryOnlineCache, getOnlineProvider } from './online';
+import {
+    checkOnline,
+    createMemoryOnlineCache,
+    getOnlineProvider,
+    createOnlineProviderRegistry,
+    createProxyProvider,
+    defaultProviderRegistry,
+    viesProvider,
+    abrProvider,
+    hmrcProvider,
+    brregProvider,
+    swissUidProvider,
+} from './online';
+import type { OnlineProviderId } from './providers-meta';
 import { createTaxIdToolExecutor } from './tools';
 import type { ToolExecutionOptions, TaxIdToolName, ToolExecutionError } from './tools';
 import {
     countryMap, territoryAliases, MAX_TAX_ID_LENGTH, normalizeCountryCode, resolveCountry, entryOnlineCountry, matchTaxId,
 } from './match';
 import type { EntityKind } from './match';
-import type { OnlineCache, OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus } from './online';
+import type {
+    OnlineCache,
+    OnlineCheckOptions,
+    OnlineCheckResult,
+    OnlineDetails,
+    OnlineStatus,
+    OnlineProvider,
+    OnlineProviderRegistry,
+} from './online';
 
-export type { OnlineCache, OnlineCheckOptions, OnlineCheckResult, OnlineDetails, OnlineStatus, EntityKind, ToolExecutionOptions, TaxIdToolName, ToolExecutionError };
+export type {
+    OnlineCache,
+    OnlineCheckOptions,
+    OnlineCheckResult,
+    OnlineDetails,
+    OnlineStatus,
+    OnlineProvider,
+    OnlineProviderRegistry,
+    EntityKind,
+    ToolExecutionOptions,
+    TaxIdToolName,
+    ToolExecutionError,
+};
 
 /**
  * Options for {@link validateTaxId} / {@link validateTaxIds}.
@@ -175,8 +208,8 @@ export interface TaxIdTypeInfo {
     hasOnlineCheck: boolean;
     /** Regular expression pattern string used to match this tax ID type */
     pattern: string;
-    /** Online registry provider handling this entry (`"vies"`, `"abr"`), or `null` */
-    onlineProvider: 'vies' | 'abr' | null;
+    /** Online registry provider handling this entry (`"vies"`, `"abr"`, `"hmrc"`, `"brreg"`, `"swiss_uid"`), or `null` */
+    onlineProvider: OnlineProviderId | null;
     /** Optional representative example value */
     example?: string;
     /** Optional human-readable display format template */
@@ -289,10 +322,27 @@ async function validateTaxId(
 
     let online: OnlineCheckResult = { status: 'not_requested' };
     if (opts.online) {
+        const targetCountry = match.onlineCountry ?? match.country;
+        let allowedByCustomRegistry = false;
+        let resolveFailed = false;
+        if (localValid && opts.registry) {
+            try {
+                const customProvider = opts.registry.resolve(targetCountry, matchedType);
+                // Compare objects, not ids: built-ins never widen which ID types are sent, while a
+                // custom provider that happens to be called "vies" is still explicitly allowlisted.
+                allowedByCustomRegistry = customProvider !== null
+                    && !defaultProviderRegistry.providers.includes(customProvider);
+            } catch {
+                resolveFailed = true;
+            }
+        }
+
         if (!localValid) {
             // Don't spend a registry round-trip on an ID that already failed locally
             online = { status: 'skipped' };
-        } else if (!onlineCheckPresent) {
+        } else if (resolveFailed) {
+            online = { status: 'unavailable', reason: 'PROVIDER_ERROR' };
+        } else if (!onlineCheckPresent && !allowedByCustomRegistry) {
             // `endpoint` is only a transport for browser use; it does not make an ID type
             // checkable. Otherwise a personal code (e.g. IT Codice Fiscale) would be sent to
             // VIES as a VAT number, come back "invalid", and wrongly fail validation.
@@ -319,11 +369,12 @@ async function validateTaxId(
                     ...opts,
                     requesterCountryCode: reqMatch.onlineCountry,
                     requesterVatNumber: reqVat,
+                    matchedType,
                 });
             }
         } else {
             // The matched entry decides the registry (e.g. XI for a Northern Ireland number under GB)
-            online = await checkOnline(match.onlineCountry as string, taxId, opts);
+            online = await checkOnline(targetCountry, taxId, { ...opts, matchedType });
         }
         if (debug) {
             // Do not print registry details: they contain the trader's name and address.
@@ -778,6 +829,14 @@ export {
     formatTaxId,
     checkOnline,
     createMemoryOnlineCache,
+    createOnlineProviderRegistry,
+    createProxyProvider,
+    defaultProviderRegistry,
+    viesProvider,
+    abrProvider,
+    hmrcProvider,
+    brregProvider,
+    swissUidProvider,
     executeTaxIdTool,
 };
 export default validateTaxId;
