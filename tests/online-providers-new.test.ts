@@ -21,7 +21,14 @@ describe('New online registries: UK HMRC, Norway Brønnøysund, Swiss UID (#195)
     const realFetch = global.fetch;
     const realCaches = (globalThis as { caches?: unknown }).caches;
 
+    const realHmrcToken = process.env.HMRC_ACCESS_TOKEN;
+
+    beforeEach(() => {
+        delete process.env.HMRC_ACCESS_TOKEN;
+    });
+
     afterEach(() => {
+        if (realHmrcToken !== undefined) process.env.HMRC_ACCESS_TOKEN = realHmrcToken;
         global.fetch = realFetch;
         if (realCaches === undefined) delete (globalThis as { caches?: unknown }).caches;
         else (globalThis as { caches?: unknown }).caches = realCaches;
@@ -229,6 +236,20 @@ describe('New online registries: UK HMRC, Norway Brønnøysund, Swiss UID (#195)
                 retries: 0,
                 fetch: limitedFetch as unknown as typeof fetch,
             })).toEqual({ status: 'unavailable', provider: 'swiss_uid', reason: 'RATE_LIMITED' });
+        });
+
+        test('LI uses ValidateUID, so a registered UID without VAT is not reported invalid', async () => {
+            const uidFetch = (result: boolean) => jest.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+                new Response(`<s:Envelope><s:Body><ValidateUIDResponse><ValidateUIDResult>${result}</ValidateUIDResult></ValidateUIDResponse></s:Body></s:Envelope>`));
+            const okFetch = uidFetch(true);
+            expect(await validateTaxId('LI', 'CHE109322551', { online: true, fetch: okFetch as unknown as typeof fetch }))
+                .toMatchObject({ isValid: true, onlineStatus: 'valid' });
+            const init = okFetch.mock.calls[0][1];
+            expect(String(init?.body)).toContain('<uid:ValidateUID><uid:uid>CHE109322551</uid:uid></uid:ValidateUID>');
+            expect(new Headers(init?.headers).get('SOAPAction')).toContain('IPublicServices/ValidateUID"');
+
+            expect(await checkOnline('LI', 'CHE123456788', { fetch: uidFetch(false) as unknown as typeof fetch }))
+                .toMatchObject({ status: 'invalid', reason: 'NOT_REGISTERED' });
         });
 
         test('privacy gate: li_vat (5 digits) is never sent to Swiss UID register', async () => {

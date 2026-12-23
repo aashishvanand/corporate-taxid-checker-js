@@ -234,7 +234,27 @@ export async function handle(req: Request, env: Env, ctx?: { waitUntil(p: Promis
         hmrcRequesterVrn = rawReqVrn;
     }
 
-    const cache = !hasHmrcRequester && typeof caches !== 'undefined' ? (caches as any).default as Cache : undefined;
+
+    const hasRequester = body?.requesterCountryCode !== undefined || body?.requesterVatNumber !== undefined;
+    let requesterCountryCode: string | undefined;
+    let requesterVatNumber: string | undefined;
+    if (hasRequester) {
+        const rawReqCountry = typeof body?.requesterCountryCode === 'string' ? body.requesterCountryCode.trim().toUpperCase() : '';
+        const rawReqVat = typeof body?.requesterVatNumber === 'string' ? body.requesterVatNumber.trim() : '';
+        if (!/^[A-Z]{2}$/.test(rawReqCountry) || !/^[A-Za-z0-9 . /-]{2,24}$/.test(rawReqVat)) {
+            return json({ status: 'invalid', provider: 'vies', reason: 'INVALID_REQUESTER_VAT' } satisfies OnlineCheckResult, 200, cors);
+        }
+        const reqDecision = localDecision(rawReqCountry, rawReqVat);
+        if (!reqDecision.ok || getOnlineProvider(reqDecision.onlineCountry) !== 'vies') {
+            return json({ status: 'invalid', provider: 'vies', reason: 'INVALID_REQUESTER_VAT' } satisfies OnlineCheckResult, 200, cors);
+        }
+        requesterCountryCode = reqDecision.onlineCountry;
+        requesterVatNumber = rawReqVat;
+    }
+
+    // Consultation numbers are per request (audit proof), so never read or store them in edge cache.
+    const bypassCache = hasRequester || hasHmrcRequester;
+    const cache = !bypassCache && typeof caches !== 'undefined' ? (caches as any).default as Cache : undefined;
     const key = cache ? cacheKey(onlineCountry, taxId) : undefined;
     if (cache && key) {
         const hit = await cache.match(key);
@@ -247,6 +267,8 @@ export async function handle(req: Request, env: Env, ctx?: { waitUntil(p: Promis
         hmrcRequesterVrn,
         timeoutMs: 8000,
         retries: 1,
+        requesterCountryCode,
+        requesterVatNumber,
     });
 
     // Never cache "unavailable": the next request should try the registry again
@@ -258,7 +280,7 @@ export async function handle(req: Request, env: Env, ctx?: { waitUntil(p: Promis
         if (ctx) ctx.waitUntil(put); else await put;
     }
 
-    return json(result, 200, cors, { 'X-Cache': hasHmrcRequester ? 'BYPASS' : 'MISS' });
+    return json(result, 200, cors, { 'X-Cache': bypassCache ? 'BYPASS' : 'MISS' });
 }
 
 export default {

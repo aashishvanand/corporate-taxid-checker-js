@@ -107,6 +107,21 @@ const { checkOnline } = require('corporate-taxid-checker-js');
 await checkOnline('GR', 'EL094014201'); // { status: 'valid', provider: 'vies', details: { ... } }
 ```
 
+#### VIES Consultation Numbers (Audit Proof)
+
+For intra-EU B2B reverse-charge sales, supply your own VAT number so VIES returns a `consultationNumber` (`requestIdentifier`) and `requestDate` to archive alongside the invoice. The requester ID is validated offline (format + checksum + VIES eligibility) before any request is sent, and caching/deduplication are bypassed because every consultation number is per request:
+
+```javascript
+const res = await validateTaxId('BE', 'BE0417497106', {
+    online: true,
+    requesterCountryCode: 'DE',
+    requesterVatNumber: 'DE136695976',
+});
+// res.onlineDetails: { name, address, consultationNumber: 'WAPI...', requestDate: '2026-12-21T...' }
+```
+
+The Cloudflare Worker accepts and forwards `requesterCountryCode` and `requesterVatNumber`, skipping edge cache reads and writes (`X-Cache: BYPASS`).
+
 **Browsers:** VIES and ABN Lookup don't send CORS headers, so browsers can't call them directly. Deploy the Cloudflare Worker in [`worker/`](worker/) and pass its URL as `endpoint`:
 
 ```javascript

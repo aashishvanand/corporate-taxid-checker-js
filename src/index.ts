@@ -322,24 +322,58 @@ async function validateTaxId(
 
     let online: OnlineCheckResult = { status: 'not_requested' };
     if (opts.online) {
-        const customProvider = opts.registry
-            ? opts.registry.resolve(match.onlineCountry ?? match.country, matchedType)
-            : null;
-        const allowedByCustomRegistry = customProvider !== null
-            && customProvider.id !== 'vies'
-            && customProvider.id !== 'abr';
+        const targetCountry = match.onlineCountry ?? match.country;
+        let allowedByCustomRegistry = false;
+        let resolveFailed = false;
+        if (localValid && opts.registry) {
+            try {
+                const customProvider = opts.registry.resolve(targetCountry, matchedType);
+                // Compare objects, not ids: built-ins never widen which ID types are sent, while a
+                // custom provider that happens to be called "vies" is still explicitly allowlisted.
+                allowedByCustomRegistry = customProvider !== null
+                    && !defaultProviderRegistry.providers.includes(customProvider);
+            } catch {
+                resolveFailed = true;
+            }
+        }
 
         if (!localValid) {
             // Don't spend a registry round-trip on an ID that already failed locally
             online = { status: 'skipped' };
+        } else if (resolveFailed) {
+            online = { status: 'unavailable', reason: 'PROVIDER_ERROR' };
         } else if (!onlineCheckPresent && !allowedByCustomRegistry) {
             // `endpoint` is only a transport for browser use; it does not make an ID type
             // checkable. Otherwise a personal code (e.g. IT Codice Fiscale) would be sent to
             // VIES as a VAT number, come back "invalid", and wrongly fail validation.
             online = { status: 'not_supported' };
+        } else if (
+            (opts.requesterCountryCode !== undefined || opts.requesterVatNumber !== undefined)
+            && getOnlineProvider(match.onlineCountry as string) === 'vies'
+        ) {
+            const reqCode = typeof opts.requesterCountryCode === 'string' ? opts.requesterCountryCode.trim().toUpperCase() : '';
+            const reqVat = typeof opts.requesterVatNumber === 'string' ? opts.requesterVatNumber.trim().toUpperCase() : '';
+            const reqMatch = reqCode && reqVat && reqVat.length <= MAX_TAX_ID_LENGTH
+                ? matchTaxId(reqCode, reqVat, debug)
+                : null;
+            const reqValid = reqMatch
+                && reqMatch.regexValid
+                && (!reqMatch.checkSumCheckPresent || reqMatch.checkSum)
+                && reqMatch.onlineCheckPresent
+                && reqMatch.onlineCountry
+                && getOnlineProvider(reqMatch.onlineCountry) === 'vies';
+            if (!reqValid) {
+                online = { status: 'invalid', provider: 'vies', reason: 'INVALID_REQUESTER_VAT' };
+            } else {
+                online = await checkOnline(match.onlineCountry as string, taxId, {
+                    ...opts,
+                    requesterCountryCode: reqMatch.onlineCountry,
+                    requesterVatNumber: reqVat,
+                    matchedType,
+                });
+            }
         } else {
             // The matched entry decides the registry (e.g. XI for a Northern Ireland number under GB)
-            const targetCountry = match.onlineCountry ?? match.country;
             online = await checkOnline(targetCountry, taxId, { ...opts, matchedType });
         }
         if (debug) {

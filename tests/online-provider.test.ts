@@ -2,10 +2,13 @@
  * Tests for explicit OnlineProvider interface and isolated custom registries (#172).
  */
 import validateTaxId, {
+    brregProvider,
     checkOnline,
+    createMemoryOnlineCache,
     createOnlineProviderRegistry,
     createProxyProvider,
     defaultProviderRegistry,
+    type OnlineCheckResult,
     type OnlineProvider,
 } from '../src/index';
 
@@ -95,5 +98,108 @@ describe('online provider interface and custom registries (#172)', () => {
         });
         expect(res).toMatchObject({ isValid: true, onlineStatus: 'not_supported' });
         expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    describe('registry refusal, key isolation and provider failures', () => {
+        const IVA = 'IT00743110157';
+        const reply = () => jest.fn(async (url: string | URL | Request, _init?: RequestInit) =>
+            new Response(JSON.stringify({ status: 'valid', provider: new URL(String(url)).hostname })));
+        const proxy = (endpoint: string, headers?: Record<string, string>) => createOnlineProviderRegistry([
+            createProxyProvider({ endpoint, headers, supportedCountries: ['IT'] }),
+        ]);
+
+        test('a registry that refuses is final, even when endpoint is set', async () => {
+            const mockFetch = reply();
+            const opts = {
+                registry: createOnlineProviderRegistry([createProxyProvider({ endpoint: 'https://a.test/' })]),
+                endpoint: 'https://b.test/',
+                fetch: mockFetch as unknown as typeof fetch,
+            };
+            expect(await checkOnline('IT', IVA, opts)).toEqual({ status: 'not_supported' });
+            expect(await validateTaxId('IT', IVA, { ...opts, online: true })).toMatchObject({ onlineStatus: 'not_supported' });
+            expect(mockFetch).not.toHaveBeenCalled();
+        });
+
+        test('cache and dedupe keys are isolated per endpoint and headers', async () => {
+            const mockFetch = reply();
+            const keys: string[] = [];
+            const memory = createMemoryOnlineCache();
+            const common = {
+                cache: { get: memory.get, set: (k: string, v: OnlineCheckResult, ttl: number) => { keys.push(k); memory.set(k, v, ttl); } },
+                dedupe: true,
+                fetch: mockFetch as unknown as typeof fetch,
+            };
+            const [a, b] = await Promise.all([
+                checkOnline('IT', IVA, { ...common, registry: proxy('https://a.test/') }),
+                checkOnline('IT', IVA, { ...common, registry: proxy('https://b.test/') }),
+            ]);
+            expect([a.provider, b.provider]).toEqual(['a.test', 'b.test']);
+            await checkOnline('IT', IVA, { ...common, registry: proxy('https://a.test/', { Authorization: 'secret-1' }) });
+            await checkOnline('IT', IVA, { ...common, registry: proxy('https://a.test/'), endpointHeaders: { Authorization: 'secret-2' } });
+            expect(mockFetch).toHaveBeenCalledTimes(4);
+            // Same configuration in a new registry object still hits the cache
+            await checkOnline('IT', IVA, { ...common, registry: proxy('https://a.test/') });
+            expect(mockFetch).toHaveBeenCalledTimes(4);
+            expect(keys.join()).not.toMatch(/secret|a\.test/);
+        });
+
+        test('custom providers are recognised by identity, not id', async () => {
+            const mockFetch = reply();
+            const named = createProxyProvider({ id: 'vies', endpoint: 'https://a.test/', supportedTypes: ['it_cf'] });
+            expect(await validateTaxId('IT', 'RSSMRA85T10A562S', {
+                online: true,
+                registry: createOnlineProviderRegistry([named]),
+                fetch: mockFetch as unknown as typeof fetch,
+            })).toMatchObject({ onlineStatus: 'valid' });
+
+            // Built-ins never widen which ID types are sent
+            const permissive = { providers: [brregProvider], resolve: () => brregProvider };
+            const noFetch = reply();
+            expect(await validateTaxId('NO', '1234567', {
+                online: true, registry: permissive, fetch: noFetch as unknown as typeof fetch,
+            })).toMatchObject({ onlineStatus: 'not_supported' });
+            expect(noFetch).not.toHaveBeenCalled();
+        });
+
+        test('throwing supports()/cacheScope() never rejects; local failures skip provider code', async () => {
+            const supports = jest.fn((): boolean => { throw new Error('boom'); });
+            const registry = createOnlineProviderRegistry([{ id: 'bad', supports, check: async () => ({ status: 'valid' }) }]);
+            expect(await checkOnline('IT', IVA, { registry })).toEqual({ status: 'unavailable', reason: 'PROVIDER_ERROR' });
+            expect(await validateTaxId('IT', IVA, { online: true, registry }))
+                .toMatchObject({ isValid: true, onlineStatus: 'unavailable', onlineReason: 'PROVIDER_ERROR' });
+            supports.mockClear();
+            expect(await validateTaxId('IT', 'IT00743110158', { online: true, registry })).toMatchObject({ onlineStatus: 'skipped' });
+            expect(supports).not.toHaveBeenCalled();
+
+            const badScope: OnlineProvider = {
+                id: 'scope',
+                supports: () => true,
+                check: async () => ({ status: 'valid' }),
+                cacheScope: () => { throw new Error('boom'); },
+            };
+            expect(await checkOnline('IT', IVA, { registry: createOnlineProviderRegistry([badScope]), dedupe: true }))
+                .toMatchObject({ status: 'valid' });
+        });
+
+        test('proxy provider reports refused redirects as PROXY_REDIRECT without retrying', async () => {
+            const mockFetch = jest.fn(async () => { throw new TypeError('fetch failed', { cause: new Error('unexpected redirect') }); });
+            expect(await checkOnline('IT', IVA, { registry: proxy('https://a.test/'), fetch: mockFetch as unknown as typeof fetch }))
+                .toMatchObject({ status: 'unavailable', reason: 'PROXY_REDIRECT' });
+            expect(mockFetch).toHaveBeenCalledTimes(1);
+        });
+
+        test('hmrcRequesterVrn is forwarded to an endpoint, for GB only, and validated', async () => {
+            const mockFetch = reply();
+            const opts = { endpoint: 'https://a.test/', fetch: mockFetch as unknown as typeof fetch };
+            await checkOnline('GB', '123456782', { ...opts, hmrcRequesterVrn: 'GB 123456782' });
+            await checkOnline('IT', IVA, { ...opts, hmrcRequesterVrn: '123456782' });
+            expect(mockFetch.mock.calls.map((c) => JSON.parse(String(c[1]?.body)))).toEqual([
+                { countryCode: 'GB', taxId: '123456782', hmrcRequesterVrn: '123456782' },
+                { countryCode: 'IT', taxId: IVA },
+            ]);
+            expect(await checkOnline('GB', '123456782', { ...opts, hmrcRequesterVrn: 'nope' }))
+                .toEqual({ status: 'invalid', provider: 'hmrc', reason: 'INVALID_REQUESTER_VRN' });
+            expect(mockFetch).toHaveBeenCalledTimes(2);
+        });
     });
 });
