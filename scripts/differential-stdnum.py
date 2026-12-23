@@ -109,7 +109,7 @@ def mutate_char(s: str, idx: int) -> str:
 
 def build_variants(cc: str, sample: str, strip_mode: str | None) -> list[str]:
     # Mutate every non-prefix alphanumeric position once to catch weight/position bugs.
-    start = 2 if (strip_mode == 'eu' and sample.startswith(('AT', 'BE', 'BG', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GB', 'EL', 'HR', 'HU', 'IE', 'IT', 'LT', 'LU', 'LV', 'MT', 'NL', 'PL', 'PT', 'RO', 'SE', 'SI', 'SK'))) else 0
+    start = 2 if (strip_mode == 'eu' and sample[:2].isalpha()) else 0
     if sample.startswith('CHE-'):
         start = 4
     variants = [sample]
@@ -138,9 +138,16 @@ def main() -> int:
         print('ERROR: lib/offline.js not found. Run `npm run build:entries` first.', file=sys.stderr)
         return 2
 
+    try:
+        importlib.import_module('stdnum')
+    except ImportError:
+        print('ERROR: python-stdnum is not installed. Run `pip install python-stdnum` first.', file=sys.stderr)
+        return 2
+
     probes = []
     for cc, tid, modname, sample, kwargs, strip_mode in CASES:
-        mod = importlib.import_module(modname)
+        # modname only ever comes from the hardcoded CASES table above.
+        mod = importlib.import_module(modname)  # nosemgrep
         for v in build_variants(cc, sample, strip_mode):
             py_ok = check_stdnum(mod, cc, v, kwargs, strip_mode)
             probes.append({
@@ -165,7 +172,7 @@ def main() -> int:
         cwd=ROOT,
         input=json.dumps(probes),
         text=True,
-        capture_output=True,
+        stdout=subprocess.PIPE,  # stderr stays visible so Node errors show up in CI logs
         check=True,
     )
     results = json.loads(proc.stdout)
