@@ -42,8 +42,8 @@ describe('worker privacy gate', () => {
     test.each([
         ['IT', 'RSSMRA85T10A562S'], // valid Codice Fiscale (personal)
         ['SE', '811218-9876'],      // valid personnummer (personal)
-        ['DE', '9198081508152'],    // valid Steuernummer (ELSTER spec example)
-        ['DE', '198/815/08152'],    // same, as printed on a tax notice
+        ['DE', '9143081508154'],    // valid Steuernummer (real München office 9143)
+        ['DE', '143/815/08154'],    // same, as printed on a tax notice
         ['FR', '07 01 987 765 486'], // valid French NIF (numéro fiscal)
         ['BG', '175074752'],        // valid BG UIC (bare 9-digit EIK, not BG-prefixed VAT)
         ['RO', '1900101123457'],    // valid Romanian CNP (13-digit personal TIN)

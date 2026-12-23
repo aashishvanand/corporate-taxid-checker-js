@@ -75,6 +75,7 @@
     "test:coverage": "jest --coverage",
     "lint": "oxlint src tests worker/src scripts",
     "generate:validators": "node scripts/generate-validators-index.js",
+    "generate:readme": "node scripts/generate-readme.js",
     "build:lib": "webpack --config webpack.node.cjs",
     "build:dist": "webpack --config webpack.browser.cjs",
     "build:dist:esm": "webpack --config webpack.browser.esm.cjs",
@@ -91,7 +92,7 @@
     "url": "git+https://github.com/aashishvanand/corporate-taxid-checker-js.git"
   },
   "author": "Aashish Vivekanand",
-  "license": "GPL-3.0-or-later",
+  "license": "MIT",
   "bugs": {
     "url": "https://github.com/aashishvanand/corporate-taxid-checker-js/issues"
   },

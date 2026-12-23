@@ -1,10 +1,16 @@
 # Changelog
 
-## [3.1.0] - 2026-12-09
+## [Unreleased]
+
+### License
+
+- **Relicensed from GPL-3.0-or-later to MIT.** Versions already on npm (3.0.0 and earlier) keep the license they were published under; the MIT license applies from the next release. The separate commercial license is no longer needed.
+
+## [3.1.0] - 2026-12-21
 
 ### Security and privacy
 
-- **Personal IDs are never sent to a registry by `validateTaxId`, `validateTaxIds` or the Worker.** The online decision is made per *matched entry* in those entry points (shared in `src/match.ts`). A direct `checkOnline` call skips that check: pass it only IDs of a registry type. A valid IT Codice Fiscale, SE personnummer, DE Steuernummer, AU TFN and similar get `not_supported` from the Worker instead of reaching VIES/ABR.
+- **Personal IDs are never sent to a registry by `validateTaxId`, `validateTaxIds` or the Worker.** The online decision is made per *matched entry* in those entry points (shared in `src/match.ts`). A direct `checkOnline` call skips that check: pass it only IDs of a registry type. A valid IT Codice Fiscale, SE personnummer, DE Steuernummer, AU TFN and similar get `not_supported` from the Worker instead of reaching VIES/ABR (extended privacy-gate test coverage in [#180](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/180)).
 - **Proxy redirects are refused** (`redirect: 'error'`, reason `PROXY_REDIRECT`), so a 307 can no longer re-send the tax ID and `endpointHeaders` to another origin.
 - **Registry replies are capped at 64 KiB** (`RESPONSE_TOO_LARGE`), fields (including the proxy `reason`) at 512 characters, and the proxy `provider` must be a short code. A non-string VIES `errorWrappers[0].error` or ABR `Message` no longer throws.
 - **Debug output no longer prints the tax ID** that passed the checksum.
@@ -16,6 +22,17 @@
 - **Northern Ireland online checks:** `XI…` numbers are checked with VIES as `XI`, whether passed with `GB` or `XI`.
 - **`EL` alias for Greece** (the VIES prefix) in validation and discovery.
 - **`maxItems`** for `validateTaxIds`: larger batches reject with a `RangeError` before any work.
+- **Opt-in in-flight deduplication and pluggable TTL cache** (`dedupe`, `cache`, `cacheTtlMs`, `createMemoryOnlineCache`) for online lookups ([#183](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/183)). Cache keys partition by registry, normalized ID, proxy endpoint, and hashed `endpointHeaders` / `abrGuid` (proxy lookups use the exact ID sent, not the normalized one); deduplication is bypassed when an `AbortSignal` is passed.
+- **Executable LLM tools** with nested bulk schema (`executeTaxIdTool`, `createTaxIdToolExecutor`) keeping secrets and transport options strictly server-side ([#184](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/184)).
+- **Enriched metadata and country/alias enumeration:** expanded `getTaxIdInfo`, added `getSupportedCountriesDetailed()`, `getTerritoryAliases()`, and `{ includeAliases }` on `getSupportedCountries()` ([#185](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/185)).
+- **Structured offline errors, `validationLevel`, and `validateTaxIdSafe`** — results now expose `validationLevel` (`'format' | 'checksum' | 'registry'`) and `errorCode`, and `validateTaxIdSafe` always returns a `TaxIdValidationResult` object ([#186](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/186)).
+- **Opt-in country-aware normalization and formatting:** `normalize: 'auto'` option on `validateTaxId`, plus `normalizeTaxId` and `formatTaxId` helpers ([#187](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/187)).
+- **Bulk ergonomics and streaming:** `validateTaxIds` preserves caller metadata and returns structured item `error` objects; added `summarizeBulkResults()` and async iterator `validateTaxIdsStream()` ([#189](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/189)).
+- **Sub-path entry points and web-targeted browser ESM:** added `./offline` (zero-network, decoupled via `src/providers-meta.ts`), `./online`, and web-targeted browser ESM bundles ([#190](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/190)).
+
+- **UK, Norwegian, Swiss and Liechtenstein online checks** through HMRC (needs `hmrcAccessToken`), Brønnøysund and the Swiss UID register ([#188](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/188)). With `online: true`, `gb_vat`, `no_mva`, `ch_vat` and `li_uid` are now sent to these registries instead of returning `not_supported`.
+- **Custom online providers:** `OnlineProvider`, `createOnlineProviderRegistry()` and `createProxyProvider()` with explicit country/type allowlists and no global state ([#188](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/188)).
+- **VIES consultation numbers:** `requesterCountryCode` / `requesterVatNumber` return a `consultationNumber` for audit proof ([#201](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/201)).
 
 ### Bug fixes
 
@@ -24,8 +41,16 @@
 - **Country codes are trimmed** in `validateTaxId`, `isCountrySupported` and `getTaxIdInfo` (as the README already said), and oversized ones are rejected before uppercasing.
 - **`timeoutMs` is capped at 60 s** and `concurrency` at 50.
 - **CH VAT checksum works again.** The parser rejected every form the regex accepts (`CHE-123456789MWST`, `CHE-123.456.789 MWST`); it now drops separators, splits the UID from the suffix, and accepts the Romansh `TPV` suffix. The regex no longer accepts arbitrary suffixes.
-- **DE Steuernummer check digits are verified** with the official ELSTER algorithms (2er-Verfahren for BW/HE/SH, modified 11er for RP, 11er for the other states incl. NRW and Berlin A/B), plus ELSTER's formal rules (Bezirk 000/998/999, NRW UUUP > 0009). Before, any number with a valid regional layout passed with `checkSum: true`. Printed forms with slashes or spaces (`198/815/08152`, `053 815 08158`) and Hessen numbers without the leading 0 are accepted. The 13-digit ELSTER form is checked exactly. A printed 10/11-digit number does not say which state issued it, so it passes if any state with that layout accepts it; on the spec's examples that still lets about 20% of wrong check digits through. Numbers are not checked against the list of real tax offices, so e.g. `99999999999` still passes as NRW (its check digit is correct).
+- **DE Steuernummer check digits are verified** with the official ELSTER algorithms (2er-Verfahren for BW/HE/SH, modified 11er for RP, 11er for the other states incl. NRW and Berlin A/B), plus ELSTER's formal rules (Bezirk 000/998/999, NRW UUUP > 0009). Before, any number with a valid regional layout passed with `checkSum: true`. Printed forms with slashes or spaces (`143/815/08154`, `014 815 08159`) and Hessen numbers without the leading 0 are accepted. The 13-digit ELSTER form is checked exactly. A printed 10/11-digit number does not say which state issued it, so it passes if any state with that layout accepts it; on the spec's examples that still lets about 20% of wrong check digits through. The office code must be one of the 594 Bundesfinanzamtsnummern in the BZSt GemFA export of 2026-12-16, so e.g. `99999999999` is rejected although its check digit is correct for NRW. Numbers from offices missing from that list (such as closed offices) are rejected too.
 - **FR VAT alphanumeric keys are verified** (python-stdnum's algorithm) instead of being accepted unchecked: `FRZZ123456789` is no longer `checkSum: true`.
+- **EC/IL checksums implemented and GH weights fixed** ([#179](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/179)).
+
+### Testing and tooling
+
+- **Checksum mutation and deterministic fuzz/property tests** ([#181](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/181)).
+- **Packed-artifact smoke test, Dependabot config for `worker/`, and semver advisory fix** ([#182](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/182)).
+- **TypeScript config updated** to `module: "ES2020"` with `moduleResolution: "bundler"` and deprecated flags removed ([#191](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/191)).
+- **GitHub Actions updates:** bumped `codeql-action` group ([#192](https://github.com/aashishvanand/corporate-taxid-checker-js/pull/192)).
 
 ## [3.0.0] - 2026-11-17
 
