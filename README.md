@@ -419,14 +419,6 @@ Contributions are welcome! Please fork the repository and submit a pull request 
 
 ## License
 
-This project is dual-licensed:
+[MIT](LICENSE) © Aashish Vivekanand
 
-### Open Source — GPLv3
-
-This project is licensed under the [GNU General Public License v3.0 or later](LICENSE) for open-source use. You are free to use, modify, and distribute this software under the terms of the GPLv3, which requires that any derivative works or projects incorporating this library also be open-sourced under the same license.
-
-### Commercial License
-
-If you wish to use this library in a **closed-source, proprietary, or commercial product** without the obligations of the GPLv3, a commercial license is available.
-
-To obtain a commercial license, please contact: **aashish@aashishvanand.me** with your proposal.
+Releases up to and including 3.0.0 were published under GPL-3.0-or-later (with a separate commercial license). Starting with the next release, the library is MIT-licensed and free to use in closed-source and commercial products.
