@@ -168,11 +168,12 @@ Validate multiple tax IDs in a single call. Offline validations run in parallel;
 ```javascript
 const { validateTaxIds, validateTaxIdsStream, summarizeBulkResults } = require('corporate-taxid-checker-js');
 
-const results = await validateTaxIds([
+const items = [
     { id: 'row-1', countryCode: 'US', taxId: '94-1577458' },
     { id: 'row-2', countryCode: 'IN', taxId: '36AAGCG6803L1ZD' },
     { id: 'row-3', countryCode: 'DE', taxId: '123456789' },
-]);
+];
+const results = await validateTaxIds(items);
 // Returns: [{ id, countryCode, taxId, result, error? }, ...]
 
 const summary = summarizeBulkResults(results);
@@ -257,7 +258,7 @@ Returns `TaxIdValidationResult` (or `'Country code not found'` for unsupported c
 | `onlineStatus` | string | `valid` / `invalid` / `unavailable` / `not_supported` / `skipped` / `not_requested` |
 | `onlineDetails` | object? | `{ name, address, status }` from the registry, when available |
 | `onlineReason` | string? | Why a check was `invalid` / `unavailable` (e.g. `MS_UNAVAILABLE`, `TIMEOUT`) |
-| `validationLevel` | string | Highest completed tier: `'format'`, `'checksum'`, or `'registry'`. Reports `'registry'` only when the registry returns `'valid'` or `'invalid'`; if a lookup fails or times out (`'unavailable'`), it remains at the highest completed local level (`'checksum'` or `'format'`). Do not use this field to determine whether a registry request was attempted (check `onlineStatus` instead). |
+| `validationLevel` | string | Highest completed tier: `'format'`, `'checksum'`, or `'registry'`. Reports `'registry'` when `onlineStatus` is `'valid'` or `'invalid'`; if a lookup fails or times out (`'unavailable'`), it remains at the highest completed local level (`'checksum'` or `'format'`). It does not prove that a request was sent: the answer may come from your `cache`, and a rejected requester VAT gives `'invalid'` with `onlineReason: 'INVALID_REQUESTER_VAT'` without contacting the registry. |
 | `errorCode` | string? | Structured offline failure code (`COUNTRY_NOT_SUPPORTED`, `INVALID_INPUT`, `FORMAT_MISMATCH`, `CHECKSUM_MISMATCH`) |
 | `normalizedTaxId` | string? | Country-normalized value when `normalize: 'auto'` is enabled |
 | `formattedTaxId` | string? | Display-formatted value when `normalize: 'auto'` is enabled |
